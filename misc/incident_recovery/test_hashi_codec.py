@@ -20,16 +20,24 @@ class HashiCodecTests(unittest.TestCase):
     def setUpClass(cls):
         cls.golden = codec.read_json(ROOT / "hashi_codec_fixture.json")
 
-    def test_native_rust_scale_and_commitment_match(self):
-        fixture = self.golden
-        self.assertEqual(codec.commitment(fixture["template"]), fixture["commitment"])
-        self.assertEqual("0x" + codec.encode_operation(fixture["template"], fixture["signatures"]).hex(), fixture["operationScale"])
-
-    def test_native_rust_signed_payloads_match(self):
-        context = self.golden["nativeContext"]
-        for approval, expected in zip(self.golden["template"]["approvals"], self.golden["signingPayloads"]):
-            result = codec.native_signing_payload(codec.raw(approval["call"]), codec.raw(approval["extra"]), context["specVersion"], context["transactionVersion"], context["genesisHash"], context["birthHash"])
-            self.assertEqual("0x" + result.hex(), expected)
+    def test_native_rust_fixtures_match_offline_encoding(self):
+        for name in ["hashi_codec_fixture.json", "hashi_codec_fixture_spec142.json", "hashi_codec_fixture_spec144.json"]:
+            with self.subTest(fixture=name):
+                fixture = codec.read_json(ROOT / name)
+                template = fixture["template"]
+                context = fixture["nativeContext"]
+                self.assertEqual(codec.commitment(template), fixture["commitment"])
+                scale = codec.encode_operation(template, fixture["signatures"])
+                self.assertEqual("0x" + scale.hex(), fixture["operationScale"])
+                approvals = template["approvals"]
+                self.assertEqual(len(approvals), len(fixture["signingPayloads"]))
+                for approval, expected in zip(approvals, fixture["signingPayloads"]):
+                    result = codec.native_signing_payload(
+                        codec.raw(approval["call"]), codec.raw(approval["extra"]),
+                        context["specVersion"], context["transactionVersion"],
+                        context["genesisHash"], context["birthHash"],
+                    )
+                    self.assertEqual("0x" + result.hex(), expected)
 
     def test_signature_witnesses_do_not_change_template_commitment(self):
         template = self.golden["template"]

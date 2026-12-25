@@ -145,7 +145,10 @@ fn handle_substrate_at_finalized_height(height: BlockNumber) {
         extrinsics_root: Default::default(),
         digest: (),
     });
-    assert_ok!(EthBridge::handle_substrate(), height);
+    assert_ok!(
+        EthBridge::handle_substrate().map(|head| head.number),
+        height
+    );
 }
 
 fn multiple_local_bridge_accounts() -> Vec<frame_system::offchain::Account<Runtime>> {
@@ -254,11 +257,10 @@ fn ocw_multisig_submission_selects_current_network_peer_and_signatory() {
 }
 
 #[test]
-fn ocw_multisig_retry_reselects_current_network_peer_after_rotation() {
+fn ocw_multisig_retry_reopens_request_without_signing_cached_call() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         let accounts = multiple_local_bridge_accounts();
-        let first = &accounts[0];
         let selected = accounts.last().unwrap();
         let bridge = crate::BridgeAccount::<Runtime>::get(ETH_NETWORK_ID).unwrap();
         crate::Peers::<Runtime>::insert(
@@ -280,45 +282,19 @@ fn ocw_multisig_retry_reselects_current_network_peer_after_rotation() {
             call: Box::new(inner),
             timepoint: bridge_multisig::Pallet::<Runtime>::sidechain_timepoint(8, 0),
         };
-        let mut pending =
+        let pending =
             crate::offchain::SignedTransactionData::<Runtime>::new(H256::zero(), None, call);
-        let fallback = EthBridge::get_signer().unwrap();
-        let nonce = System::account_nonce(&selected.id);
-        assert!(pending.resend(&fallback));
-        assert_eq!(System::account_nonce(&selected.id), nonce + 1);
-        assert_eq!(pending.submitted_at, Some(System::block_number()));
-        let transactions = state.pool_state.read().transactions.clone();
-        let submitted = TestExtrinsic::decode(&mut &transactions[0][..]).unwrap();
-        assert_eq!(submitted.preamble.to_signed().unwrap().0, selected.id);
-        assert_eq!(
-            pending.extrinsic_hash,
-            H256(sp_io::hashing::blake2_256(&transactions[0]))
-        );
-
-        // The cached call's authorized signer changes with current membership, not its old origin.
-        crate::Peers::<Runtime>::insert(
-            ETH_NETWORK_ID,
-            std::collections::BTreeSet::from([first.id.clone()]),
-        );
-        bridge_multisig::Accounts::<Runtime>::insert(
-            &bridge,
-            bridge_multisig::MultisigAccount::new(vec![first.id.clone()]),
-        );
-        let nonce = System::account_nonce(&first.id);
-        assert!(pending.resend(&fallback));
-        assert_eq!(System::account_nonce(&first.id), nonce + 1);
-        let transactions = state.pool_state.read().transactions.clone();
-        let submitted = TestExtrinsic::decode(&mut &transactions[1][..]).unwrap();
-        assert_eq!(submitted.preamble.to_signed().unwrap().0, first.id);
-        assert_eq!(
-            pending.extrinsic_hash,
-            H256(sp_io::hashing::blake2_256(&transactions[1]))
-        );
+        let key = EthBridge::handled_request_key(ETH_NETWORK_ID, hash);
+        let handled = StorageValueRef::persistent(key.as_bytes());
+        handled.set(&5u64);
+        pending.reschedule();
+        assert_eq!(handled.get::<u64>().unwrap(), None);
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
 #[test]
-fn ocw_outgoing_retry_keeps_payload_key_and_rejects_removed_peer() {
+fn ocw_outgoing_retry_discards_cached_proof_and_reopens_pending_request() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         let accounts = multiple_local_bridge_accounts();
@@ -351,23 +327,23 @@ fn ocw_outgoing_retry_keeps_payload_key_and_rejects_removed_peer() {
             },
             network_id: ETH_NETWORK_ID,
         };
-        let mut pending =
+        let pending =
             crate::offchain::SignedTransactionData::<Runtime>::new(H256::zero(), None, call);
-        let fallback = EthBridge::get_signer().unwrap();
-        assert!(pending.resend(&fallback));
-        let transactions = state.pool_state.read().transactions.clone();
-        let submitted = TestExtrinsic::decode(&mut &transactions[0][..]).unwrap();
-        assert_eq!(submitted.preamble.to_signed().unwrap().0, selected.id);
-        let hash = pending.extrinsic_hash;
-        let nonce = System::account_nonce(&first.id);
-        crate::Peers::<Runtime>::insert(
-            ETH_NETWORK_ID,
-            std::collections::BTreeSet::from([first.id.clone()]),
-        );
-        assert!(!pending.resend(&fallback));
-        assert_eq!(pending.extrinsic_hash, hash);
-        assert_eq!(System::account_nonce(&first.id), nonce);
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
+        let hash = request_hash;
+        crate::RequestStatuses::<Runtime>::remove(ETH_NETWORK_ID, hash);
+        let key = EthBridge::handled_request_key(ETH_NETWORK_ID, hash);
+        let handled = StorageValueRef::persistent(key.as_bytes());
+        let other_network_key = EthBridge::handled_request_key(ETH_NETWORK_ID + 1, hash);
+        let other_network = StorageValueRef::persistent(other_network_key.as_bytes());
+        other_network.set(&9u64);
+        handled.set(&5u64);
+        pending.reschedule();
+        assert_eq!(handled.get::<u64>().unwrap(), Some(5));
+        crate::RequestStatuses::<Runtime>::insert(ETH_NETWORK_ID, hash, RequestStatus::Pending);
+        pending.reschedule();
+        assert_eq!(handled.get::<u64>().unwrap(), None);
+        assert_eq!(other_network.get::<u64>().unwrap(), Some(9));
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
@@ -401,17 +377,14 @@ fn ocw_cancellation_selects_current_network_peer_and_signatory() {
 }
 
 #[test]
-fn ocw_generic_transaction_keeps_unfiltered_signer() {
+fn ocw_rejects_non_bridge_transactions() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
-        let accounts = multiple_local_bridge_accounts();
-        crate::Peers::<Runtime>::remove(ETH_NETWORK_ID);
-        assert_ok!(EthBridge::send_transaction(
-            frame_system::Call::<Runtime>::remark { remark: vec![1] }
-        ));
-        let transactions = state.pool_state.read().transactions.clone();
-        let submitted = TestExtrinsic::decode(&mut &transactions[0][..]).unwrap();
-        assert_eq!(submitted.preamble.to_signed().unwrap().0, accounts[0].id);
+        assert_eq!(
+            EthBridge::send_transaction(frame_system::Call::<Runtime>::remark { remark: vec![1] }),
+            Err(Error::Forbidden)
+        );
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
@@ -451,7 +424,18 @@ fn ocw_mark_as_done_targets_original_outgoing_hash() {
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let alice = get_account_id_from_seed::<sr25519::Public>("Alice");
-        let outgoing_hash = H256::repeat_byte(0x42);
+        let outgoing =
+            crate::requests::OffchainRequest::from(crate::requests::OutgoingTransfer::<Runtime> {
+                from: alice.clone(),
+                to: sp_core::H160::repeat_byte(3),
+                asset_id: XOR.into(),
+                amount: 10,
+                nonce: 0,
+                network_id: net_id,
+                timepoint: Default::default(),
+            });
+        let outgoing_hash = outgoing.hash();
+        crate::Requests::<Runtime>::insert(net_id, outgoing_hash, outgoing);
 
         crate::RequestStatuses::<Runtime>::insert(
             net_id,
@@ -482,6 +466,16 @@ fn ocw_mark_as_done_targets_original_outgoing_hash() {
         let IncomingRequest::MarkAsDone(mark_as_done) = incoming else {
             panic!("expected MarkAsDone incoming request");
         };
+        let rpc = state.http_requests();
+        let used = rpc
+            .iter()
+            .find(|request| request["method"] == "eth_call")
+            .unwrap();
+        assert_eq!(used["params"][1], "0x309");
+        assert_eq!(
+            used["params"][0]["to"],
+            serde_json::json!(EthBridge::bridge_contract_address(net_id))
+        );
         assert_eq!(mark_as_done.outgoing_request_hash, outgoing_hash);
         assert_eq!(mark_as_done.initial_request_hash, load_hash);
         assert_eq!(mark_as_done.author, alice);
@@ -662,7 +656,18 @@ fn ocw_retries_mark_as_done_when_used_result_is_malformed() {
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let alice = get_account_id_from_seed::<sr25519::Public>("Alice");
-        let outgoing_hash = H256::repeat_byte(0x47);
+        let outgoing =
+            crate::requests::OffchainRequest::from(crate::requests::OutgoingTransfer::<Runtime> {
+                from: alice.clone(),
+                to: sp_core::H160::repeat_byte(3),
+                asset_id: XOR.into(),
+                amount: 10,
+                nonce: 0,
+                network_id: net_id,
+                timepoint: Default::default(),
+            });
+        let outgoing_hash = outgoing.hash();
+        crate::Requests::<Runtime>::insert(net_id, outgoing_hash, outgoing);
 
         crate::RequestStatuses::<Runtime>::insert(
             net_id,
@@ -690,7 +695,7 @@ fn ocw_retries_mark_as_done_when_used_result_is_malformed() {
             crate::LoadToIncomingRequestHash::<Runtime>::get(net_id, load_hash),
             H256::zero()
         );
-        let handled_key = format!("eth-bridge-ocw::handled-request-{:?}", load_hash);
+        let handled_key = EthBridge::handled_request_key(ETH_NETWORK_ID, load_hash);
         assert_eq!(
             state.storage_read::<BlockNumber>(handled_key.as_bytes()),
             None
@@ -708,6 +713,22 @@ fn ocw_should_prune_stale_hashes_from_requests_queue() {
         crate::RequestsQueue::<Runtime>::mutate(net_id, |queue| queue.push(stale_hash));
         assert!(crate::RequestsQueue::<Runtime>::get(net_id).contains(&stale_hash));
 
+        let wrong_key = H256::repeat_byte(0xab);
+        let load = crate::requests::OffchainRequest::LoadIncoming(
+            crate::requests::LoadIncomingRequest::Transaction(
+                crate::requests::LoadIncomingTransactionRequest::<Runtime>::new(
+                    get_account_id_from_seed::<sr25519::Public>("Alice"),
+                    H256::repeat_byte(0xac),
+                    Default::default(),
+                    IncomingTransactionRequestKind::Transfer,
+                    net_id,
+                ),
+            ),
+        );
+        crate::Requests::<Runtime>::insert(net_id, wrong_key, load);
+        crate::RequestStatuses::<Runtime>::insert(net_id, wrong_key, RequestStatus::Pending);
+        crate::RequestsQueue::<Runtime>::append(net_id, wrong_key);
+
         state.run_next_offchain_with_params(
             0,
             frame_system::Pallet::<Runtime>::block_number() + 1,
@@ -715,6 +736,9 @@ fn ocw_should_prune_stale_hashes_from_requests_queue() {
         );
 
         assert!(!crate::RequestsQueue::<Runtime>::get(net_id).contains(&stale_hash));
+        assert!(crate::RequestsQueue::<Runtime>::get(net_id).contains(&wrong_key));
+        assert!(state.pending_txs().is_empty());
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
@@ -1183,7 +1207,7 @@ fn ocw_should_retry_when_abort_submission_fails() {
             Some(RequestStatus::Pending)
         );
         assert!(crate::RequestsQueue::<Runtime>::get(net_id).contains(&tx_hash));
-        let handled_key = format!("eth-bridge-ocw::handled-request-{:?}", tx_hash);
+        let handled_key = EthBridge::handled_request_key(ETH_NETWORK_ID, tx_hash);
         assert_eq!(
             state.storage_read::<BlockNumber>(handled_key.as_bytes()),
             None
@@ -1236,10 +1260,9 @@ fn ocw_should_not_panic_on_receipt_without_block_number() {
             ..Default::default()
         });
         state.run_next_offchain_and_dispatch_txs();
-        let dispatch_error: DispatchError = Error::EthTransactionIsPending.into();
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, tx_hash),
-            Some(RequestStatus::Failed(dispatch_error.stripped()))
+            Some(RequestStatus::Pending)
         );
     });
 }
@@ -1756,7 +1779,10 @@ fn pending_multisig_rehandle_due_survives_main_log_scan() {
         // The main scan consumes this worker's log-request budget at the periodic boundary.
         push_global_json_rpc_response(types::U64::from(200u64));
         push_global_json_rpc_response::<[Log; 0]>([]);
-        EthBridge::handle_network(ETH_NETWORK_ID, RE_HANDLE_TXS_PERIOD.into());
+        EthBridge::handle_network(
+            ETH_NETWORK_ID,
+            mock_finalized_head(RE_HANDLE_TXS_PERIOD.into()),
+        );
         assert_eq!(state.storage_read::<bool>(due_key.as_bytes()), Some(true));
         assert_eq!(state.storage_read::<bool>(handled_key.as_bytes()), None);
         assert_eq!(
@@ -1768,7 +1794,10 @@ fn pending_multisig_rehandle_due_survives_main_log_scan() {
         // priority on the first worker after the periodic boundary.
         push_global_json_rpc_response(types::U64::from(200u64));
         push_global_json_rpc_response::<[Log; 0]>([]);
-        EthBridge::handle_network(ETH_NETWORK_ID, (RE_HANDLE_TXS_PERIOD + 1).into());
+        EthBridge::handle_network(
+            ETH_NETWORK_ID,
+            mock_finalized_head((RE_HANDLE_TXS_PERIOD + 1).into()),
+        );
         assert_eq!(state.storage_read::<bool>(due_key.as_bytes()), Some(false));
         assert_eq!(
             state.storage_read::<bool>(handled_key.as_bytes()),
@@ -1805,7 +1834,10 @@ fn pending_multisig_rehandle_generation_handles_boundary_jump_once() {
 
         // Observe the generation immediately before the boundary.
         push_global_json_rpc_response(types::U64::from(100u64));
-        EthBridge::handle_network(ETH_NETWORK_ID, (RE_HANDLE_TXS_PERIOD - 1).into());
+        EthBridge::handle_network(
+            ETH_NETWORK_ID,
+            mock_finalized_head((RE_HANDLE_TXS_PERIOD - 1).into()),
+        );
         assert_eq!(
             state.storage_read::<u64>(generation_key.as_bytes()),
             Some(0)
@@ -1815,7 +1847,10 @@ fn pending_multisig_rehandle_generation_handles_boundary_jump_once() {
         // Jump over the exact boundary. Advancing the generation still schedules one attempt.
         push_global_json_rpc_response(types::U64::from(100u64));
         push_global_json_rpc_response::<[Log; 0]>([]);
-        EthBridge::handle_network(ETH_NETWORK_ID, (RE_HANDLE_TXS_PERIOD + 1).into());
+        EthBridge::handle_network(
+            ETH_NETWORK_ID,
+            mock_finalized_head((RE_HANDLE_TXS_PERIOD + 1).into()),
+        );
         assert_eq!(
             state.storage_read::<bool>(first_handled_key.as_bytes()),
             Some(true)
@@ -1831,7 +1866,10 @@ fn pending_multisig_rehandle_generation_handles_boundary_jump_once() {
         let second_handled_key =
             pending_multisig_rehandle_key("eth-bridge-ocw::eth-re-handle-handled", 0x48, 0, 13);
         push_global_json_rpc_response(types::U64::from(100u64));
-        EthBridge::handle_network(ETH_NETWORK_ID, (RE_HANDLE_TXS_PERIOD + 1).into());
+        EthBridge::handle_network(
+            ETH_NETWORK_ID,
+            mock_finalized_head((RE_HANDLE_TXS_PERIOD + 1).into()),
+        );
         assert_eq!(
             state.storage_read::<bool>(second_handled_key.as_bytes()),
             None
@@ -2045,7 +2083,7 @@ fn should_reapprove_on_long_pending() {
 }
 
 #[test]
-fn should_resend_incoming_requests_from_failed_offchain_queue() {
+fn failed_incoming_submission_is_rebuilt_from_the_canonical_scan() {
     let mut builder = ExtBuilder::new();
     builder.add_network(
         vec![AssetConfig::Sidechain {
@@ -2090,7 +2128,10 @@ fn should_resend_incoming_requests_from_failed_offchain_queue() {
             frame_system::Pallet::<Runtime>::block_number() + 1,
             true,
         );
-        state.push_response([log]);
+        log.block_hash = Some(types::H256::repeat_byte(1));
+        log.log_index = Some(0.into());
+        state.push_response([log.clone()]);
+        state.push_response(crate::tests::mock::receipt_for_log(&log));
 
         state.set_should_fail_send_signed_transactions(true);
 
@@ -2101,42 +2142,15 @@ fn should_resend_incoming_requests_from_failed_offchain_queue() {
             true,
         );
 
+        // The retry must rediscover the receipt. The event has disappeared
+        // from the canonical scan, so it cannot submit the cached deposit.
+        state.set_should_fail_send_signed_transactions(false);
         state.push_response::<[Log; 0]>([]);
         state.run_next_offchain_and_dispatch_txs();
-        assert_eq!(state.pending_txs().len(), 1);
-        assert_eq!(state.pool_state.read().transactions.len(), 0);
-        // Make the extrinsic move to the secondary (failed txs) queue.
-        for _ in 0..MAX_FAILED_SEND_SIGNED_TX_RETRIES - 1 {
-            state.run_next_offchain_and_dispatch_txs();
-            assert_eq!(state.pending_txs().len(), 1);
-            assert_eq!(state.failed_pending_txs().len(), 0);
-            assert_eq!(state.pool_state.read().transactions.len(), 0);
-        }
-        state.run_next_offchain_and_dispatch_txs();
-        assert_eq!(state.pending_txs().len(), 0);
-        assert_eq!(state.failed_pending_txs().len(), 1);
-        assert_eq!(state.pool_state.read().transactions.len(), 0);
-
-        // Wait for the re-handle stage.
-        for _ in 0..RE_HANDLE_TXS_PERIOD - 5 {
-            state.run_next_offchain_and_dispatch_txs();
-        }
-
-        assert_eq!(state.pending_txs().len(), 1);
-        assert_eq!(state.failed_pending_txs().len(), 1);
-        assert_eq!(state.pool_state.read().transactions.len(), 0);
-
-        state.set_should_fail_send_signed_transactions(false);
-
-        state.run_next_offchain_and_dispatch_txs();
-        // Re-handle again and check that the transactions was removed from the secondary qeueue.
-        for _ in 0..RE_HANDLE_TXS_PERIOD {
-            state.run_next_offchain_and_dispatch_txs();
-        }
-
-        assert_eq!(state.pending_txs().len(), 1);
-        assert_eq!(state.failed_pending_txs().len(), 0);
-        assert_eq!(state.pool_state.read().transactions.len(), 0);
+        assert!(state.pending_txs().is_empty());
+        assert!(state.failed_pending_txs().is_empty());
+        assert!(state.pool_state.read().transactions.is_empty());
+        assert!(crate::RequestStatuses::<Runtime>::get(net_id, tx_hash).is_none());
     });
 }
 
@@ -2170,36 +2184,18 @@ fn failed_import_recovery_ignores_status_from_another_network() {
 
         handle_substrate_at_finalized_height(RE_HANDLE_TXS_PERIOD.into());
 
-        // The builder installs only network 0's key. Its completed status must neither
-        // discard this network's request nor authorize signing on this network's behalf.
-        assert_eq!(state.failed_pending_txs().len(), 1);
+        // Work is scheduled on the original network. Signing requires a
+        // fresh scan on a node that is still one of its peers.
+        let key = format!("eth-bridge-ocw::eth-to-handle-from-height-{:?}", network_id);
+        assert_eq!(
+            StorageValueRef::persistent(key.as_bytes())
+                .get::<u64>()
+                .unwrap(),
+            Some(0)
+        );
+        assert!(state.failed_pending_txs().is_empty());
         assert!(state.pending_txs().is_empty());
         assert!(state.pool_state.read().transactions.is_empty());
-        let (public, peer, seed) = &state.networks[&network_id].ocw_keypairs[0];
-        let local_public = sp_io::crypto::ecdsa_generate(
-            crate::KEY_TYPE,
-            Some(format!("0x{}", seed.to_hex::<String>()).into_bytes()),
-        );
-        assert_eq!(sp_runtime::MultiSigner::from(local_public), public.clone());
-
-        handle_substrate_at_finalized_height((2 * RE_HANDLE_TXS_PERIOD).into());
-
-        assert_eq!(state.failed_pending_txs().len(), 1);
-        assert_eq!(state.pending_txs().len(), 1);
-        let transactions = state.pool_state.read().transactions.clone();
-        assert_eq!(transactions.len(), 1);
-        let submitted = TestExtrinsic::decode(&mut &transactions[0][..]).unwrap();
-        assert_eq!(submitted.preamble.to_signed().unwrap().0, peer.clone());
-        let RuntimeCall::Multisig(bridge_multisig::Call::as_multi_threshold_1 { id, .. }) =
-            submitted.function
-        else {
-            panic!("recovery submits a bridge multisig import");
-        };
-        assert_eq!(crate::BridgeAccount::<Runtime>::get(network_id), Some(id));
-        assert_eq!(
-            crate::RequestStatuses::<Runtime>::get(network_id, tx_hash),
-            None
-        );
     });
 }
 
@@ -2213,17 +2209,18 @@ fn failed_import_recovery_runs_after_skipped_finalized_boundary() {
         assert!(state.pool_state.read().transactions.is_empty());
 
         handle_substrate_at_finalized_height((RE_HANDLE_TXS_PERIOD + 1).into());
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
-
+        let cursor = StorageValueRef::persistent(b"eth-bridge-ocw::eth-to-handle-from-height-0");
+        assert_eq!(cursor.get::<u64>().unwrap(), Some(0));
+        cursor.set(&10u64);
+        insert_failed_incoming_import(ETH_NETWORK_ID, H256::repeat_byte(0x73));
         handle_substrate_at_finalized_height((RE_HANDLE_TXS_PERIOD + 1).into());
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
-
+        assert_eq!(cursor.get::<u64>().unwrap(), Some(10));
         handle_substrate_at_finalized_height((RE_HANDLE_TXS_PERIOD - 1).into());
         handle_substrate_at_finalized_height((RE_HANDLE_TXS_PERIOD + 1).into());
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
-
+        assert_eq!(cursor.get::<u64>().unwrap(), Some(10));
         handle_substrate_at_finalized_height((2 * RE_HANDLE_TXS_PERIOD + 1).into());
-        assert_eq!(state.pool_state.read().transactions.len(), 2);
+        assert_eq!(cursor.get::<u64>().unwrap(), Some(0));
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
@@ -2234,11 +2231,11 @@ fn failed_import_recovery_runs_once_for_repeated_finalized_boundary() {
         insert_failed_incoming_import(ETH_NETWORK_ID, H256::repeat_byte(0x74));
 
         handle_substrate_at_finalized_height(RE_HANDLE_TXS_PERIOD.into());
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
-
+        assert!(state.failed_pending_txs().is_empty());
+        insert_failed_incoming_import(ETH_NETWORK_ID, H256::repeat_byte(0x74));
         handle_substrate_at_finalized_height(RE_HANDLE_TXS_PERIOD.into());
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
         assert_eq!(state.failed_pending_txs().len(), 1);
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 

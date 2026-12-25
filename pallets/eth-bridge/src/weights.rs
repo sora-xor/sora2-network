@@ -301,9 +301,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		//  Measured:  `77325`
 		//  Estimated: `80790`
 		// Recalibrated base; variable recovery and message costs are added separately.
-		Weight::from_parts(700_000_000, 80790)
-			.saturating_add(T::DbWeight::get().reads(23_u64))
-			.saturating_add(T::DbWeight::get().writes(6_u64))
+		// A completed removal can release the repaired peer reference and its FRAME consumer.
+		Weight::from_parts(700_000_000, 80790 + 6500)
+			.saturating_add(T::DbWeight::get().reads(25_u64))
+			.saturating_add(T::DbWeight::get().writes(8_u64))
 	}
 	/// Storage: `EthBridge::BridgeAccount` (r:1 w:0)
 	/// Proof: `EthBridge::BridgeAccount` (`max_values`: None, `max_size`: None, mode: `Measured`)
@@ -560,9 +561,10 @@ impl WeightInfo for () {
 		//  Measured:  `77325`
 		//  Estimated: `80790`
 		// Recalibrated base; variable recovery and message costs are added separately.
-		Weight::from_parts(700_000_000, 80790)
-			.saturating_add(RocksDbWeight::get().reads(23_u64))
-			.saturating_add(RocksDbWeight::get().writes(6_u64))
+		// A completed removal can release the repaired peer reference and its FRAME consumer.
+		Weight::from_parts(700_000_000, 80790 + 6500)
+			.saturating_add(RocksDbWeight::get().reads(25_u64))
+			.saturating_add(RocksDbWeight::get().writes(8_u64))
 	}
 	/// Storage: `EthBridge::BridgeAccount` (r:1 w:0)
 	/// Proof: `EthBridge::BridgeAccount` (`max_values`: None, `max_size`: None, mode: `Measured`)

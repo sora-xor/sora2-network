@@ -37,8 +37,8 @@ use crate::requests::{
 };
 use crate::tests::mock::{get_account_id_from_seed, ExtBuilder};
 use crate::tests::{
-    approve_next_request, approve_request, assert_incoming_request_done,
-    assert_incoming_request_registration_failed, request_incoming, ETH_NETWORK_ID,
+    approve_next_request, approve_request, assert_incoming_request_done, request_incoming,
+    ETH_NETWORK_ID,
 };
 use crate::types::{Bytes, Transaction};
 use crate::{types, EthAddress};
@@ -60,10 +60,21 @@ fn canonical_peer_pair_fixture(
     crate::requests::OffchainRequest<Runtime>,
     crate::requests::OutgoingRemovePeerCompat<Runtime>,
 ) {
+    peer_pair(nonce, AccountId::new([3; 32]), H160::repeat_byte(2))
+}
+
+fn peer_pair(
+    nonce: u64,
+    peer_account_id: AccountId,
+    peer_address: H160,
+) -> (
+    crate::requests::OffchainRequest<Runtime>,
+    crate::requests::OutgoingAddPeerCompat<Runtime>,
+    crate::requests::OffchainRequest<Runtime>,
+    crate::requests::OutgoingRemovePeerCompat<Runtime>,
+) {
     use crate::requests::{OffchainRequest, OutgoingRequest};
     let author = AccountId::new([1; 32]);
-    let peer_account_id = AccountId::new([3; 32]);
-    let peer_address = H160::repeat_byte(2);
     let timepoint = bridge_multisig::BridgeTimepoint {
         height: bridge_multisig::MultiChainHeight::Thischain(42),
         index: 3,
@@ -107,6 +118,47 @@ fn canonical_peer_pair_fixture(
         },
     ));
     (add, add_compat, remove, remove_compat)
+}
+
+/// Restore the pair, reserves and signatures that could already be on-chain at upgrade.
+fn restore_approved_peer_pair(state: &State, peer: AccountId, address: H160, add: bool) {
+    use crate::requests::{OffchainRequest, OutgoingRequest};
+    let (primary_add, compat_add, primary_remove, compat_remove) = peer_pair(0, peer, address);
+    let pair = if add {
+        [
+            primary_add,
+            OffchainRequest::outgoing(OutgoingRequest::AddPeerCompat(compat_add)),
+        ]
+    } else {
+        [
+            OffchainRequest::outgoing(OutgoingRequest::RemovePeerCompat(compat_remove)),
+            primary_remove,
+        ]
+    };
+    for entry in &pair {
+        assert_ok!(entry.prepare());
+    }
+    for entry in pair {
+        let (request, hash) = entry.as_outgoing().unwrap();
+        let net = request.network_id();
+        super::restore_stored_quorum(state, request, hash);
+        crate::Requests::<Runtime>::insert(net, hash, entry);
+        crate::RequestsQueue::<Runtime>::mutate(net, |queue| queue.push(hash));
+        crate::RequestStatuses::<Runtime>::insert(net, hash, RequestStatus::Pending);
+    }
+}
+
+fn settle_next_peer_request(net: u32) {
+    let hash = crate::RequestsQueue::<Runtime>::get(net)[0];
+    assert_ok!(EthBridge::finalize_approved_request(
+        RuntimeOrigin::signed(AccountId::new([11; 32])),
+        net,
+        hash
+    ));
+    assert_eq!(
+        crate::RequestStatuses::<Runtime>::get(net, hash),
+        Some(RequestStatus::ApprovalsReady)
+    );
 }
 
 #[test]
@@ -301,7 +353,7 @@ fn peer_pair_lookup_does_not_scan_unrelated_history() {
 }
 
 #[test]
-fn should_add_peer_in_eth_network() {
+fn retained_ethereum_peer_addition_can_settle() {
     let (mut ext, state) = ExtBuilder::default().build();
 
     ext.execute_with(|| {
@@ -316,17 +368,12 @@ fn should_add_peer_in_eth_network() {
         let new_peer_id = signer.into_account();
         let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(&new_peer_id, 1u32.into());
         let new_peer_address = eth::public_key_to_eth_address(&public);
-        assert_ok!(EthBridge::add_peer(
-            RuntimeOrigin::root(),
-            new_peer_id.clone(),
-            new_peer_address,
-            net_id,
-        ));
+        restore_approved_peer_pair(&state, new_peer_id.clone(), new_peer_address, true);
         assert_eq!(
             crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
             new_peer_id
         );
-        approve_next_request(&state, net_id).expect("request wasn't approved");
+        settle_next_peer_request(net_id);
         assert_eq!(
             crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
             new_peer_id
@@ -339,7 +386,7 @@ fn should_add_peer_in_eth_network() {
             crate::PeerAddress::<Runtime>::get(net_id, &new_peer_id),
             new_peer_address
         );
-        approve_next_request(&state, net_id).expect("request wasn't approved");
+        settle_next_peer_request(net_id);
         // incoming request part
         // peer is added to Bridge contract
         let tx_hash = request_incoming(
@@ -356,7 +403,7 @@ fn should_add_peer_in_eth_network() {
             author: alice.clone(),
             tx_hash,
             at_height: 1,
-            timepoint: Default::default(),
+            timepoint: bridge_multisig::Pallet::<Runtime>::thischain_timepoint(),
             network_id: net_id,
         });
         assert_incoming_request_done(&state, incoming_request.clone()).unwrap();
@@ -378,7 +425,7 @@ fn should_add_peer_in_eth_network() {
                 author: alice.clone(),
                 tx_hash,
                 at_height: 3,
-                timepoint: Default::default(),
+                timepoint: bridge_multisig::Pallet::<Runtime>::thischain_timepoint(),
                 network_id: net_id,
             });
         assert!(!crate::Peers::<Runtime>::get(net_id).contains(&new_peer_id));
@@ -401,14 +448,7 @@ fn should_reject_direct_incoming_xor_peer_compat_request() {
         let alice = get_account_id_from_seed::<sr25519::Public>("Alice");
         let peer_id = get_account_id_from_seed::<sr25519::Public>("Bob");
         let peer_address = H160::repeat_byte(0x11);
-        let tx_hash = request_incoming(
-            alice.clone(),
-            H256::from_slice(&[9u8; 32]),
-            IncomingTransactionRequestKind::AddPeerCompat.into(),
-            net_id,
-        )
-        .unwrap();
-
+        let tx_hash = H256::repeat_byte(9);
         let incoming_request =
             IncomingRequest::ChangePeersCompat(crate::IncomingChangePeersCompat {
                 peer_account_id: peer_id,
@@ -422,12 +462,11 @@ fn should_reject_direct_incoming_xor_peer_compat_request() {
                 network_id: net_id,
             });
 
-        assert_incoming_request_registration_failed(
-            &state,
-            incoming_request,
-            Error::DeprecatedLegacyXor,
-        )
-        .unwrap();
+        let bridge = state.networks[&net_id].config.bridge_account_id.clone();
+        assert_err!(
+            EthBridge::register_incoming_request(RuntimeOrigin::signed(bridge), incoming_request),
+            Error::DeprecatedLegacyXor
+        );
     });
 }
 
@@ -459,6 +498,20 @@ fn should_add_peer_in_simple_networks() {
             crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
             new_peer_id
         );
+        let hash = crate::RequestsQueue::<Runtime>::get(net_id)[0];
+        let approving_peer = &state.networks[&net_id].ocw_keypairs[0].1;
+        crate::PendingPeerOperation::<Runtime>::insert(
+            net_id,
+            false,
+            (hash, new_peer_address, false),
+        );
+        assert!(EthBridge::outgoing_approval_digest(net_id, hash, approving_peer).is_none());
+        crate::PendingPeerOperation::<Runtime>::insert(
+            net_id,
+            false,
+            (hash, new_peer_address, true),
+        );
+        assert!(EthBridge::outgoing_approval_digest(net_id, hash, approving_peer).is_some());
         approve_next_request(&state, net_id).expect("request wasn't approved");
         assert_eq!(
             crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
@@ -487,7 +540,7 @@ fn should_add_peer_in_simple_networks() {
             author: alice.clone(),
             tx_hash,
             at_height: 1,
-            timepoint: Default::default(),
+            timepoint: bridge_multisig::Pallet::<Runtime>::thischain_timepoint(),
             network_id: net_id,
         });
         assert!(!crate::Peers::<Runtime>::get(net_id).contains(&new_peer_id));
@@ -517,7 +570,7 @@ fn should_remove_peer_in_simple_network() {
         assert_ok!(EthBridge::remove_peer(
             RuntimeOrigin::root(),
             peer_id.clone(),
-            Some(H160::repeat_byte(12)),
+            Some(eth::public_key_to_eth_address(&public)),
             net_id,
         ));
         assert_eq!(
@@ -525,6 +578,12 @@ fn should_remove_peer_in_simple_network() {
             peer_id
         );
         assert!(crate::Peers::<Runtime>::get(net_id).contains(&peer_id));
+        let hash = crate::RequestsQueue::<Runtime>::get(net_id)[0];
+        let approving_peer = &state.networks[&net_id].ocw_keypairs[0].1;
+        crate::PendingPeer::<Runtime>::remove(net_id);
+        assert!(EthBridge::outgoing_approval_digest(net_id, hash, approving_peer).is_none());
+        crate::PendingPeer::<Runtime>::insert(net_id, peer_id);
+        assert!(EthBridge::outgoing_approval_digest(net_id, hash, approving_peer).is_some());
         approve_next_request(&state, net_id).expect("request wasn't approved");
         assert_eq!(
             &crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
@@ -551,7 +610,7 @@ fn should_remove_peer_in_simple_network() {
             author: alice.clone(),
             tx_hash,
             at_height: 1,
-            timepoint: Default::default(),
+            timepoint: bridge_multisig::Pallet::<Runtime>::thischain_timepoint(),
             network_id: net_id,
         });
         assert_incoming_request_done(&state, incoming_request.clone()).unwrap();
@@ -564,7 +623,7 @@ fn should_remove_peer_in_simple_network() {
 }
 
 #[test]
-fn should_remove_peer_in_eth_network() {
+fn retained_ethereum_peer_removal_can_settle() {
     let mut builder = ExtBuilder::new();
     builder.add_network(vec![], None, Some(5), Default::default());
     let (mut ext, state) = builder.build();
@@ -578,19 +637,19 @@ fn should_remove_peer_in_eth_network() {
         let public = PublicKey::from_secret_key(&SecretKey::parse_slice(&seed[..]).unwrap());
 
         // outgoing request part
-        assert_ok!(EthBridge::remove_peer(
-            RuntimeOrigin::root(),
+        restore_approved_peer_pair(
+            &state,
             peer_id.clone(),
-            Some(H160::repeat_byte(12)),
-            net_id,
-        ));
+            eth::public_key_to_eth_address(&public),
+            false,
+        );
         assert_eq!(
             &crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
             peer_id
         );
         assert!(crate::Peers::<Runtime>::get(net_id).contains(&peer_id));
-        approve_next_request(&state, net_id).expect("request wasn't approved");
-        approve_next_request(&state, net_id).expect("request wasn't approved");
+        settle_next_peer_request(net_id);
+        settle_next_peer_request(net_id);
         assert_eq!(
             &crate::PendingPeer::<Runtime>::get(net_id).unwrap(),
             peer_id
@@ -616,7 +675,7 @@ fn should_remove_peer_in_eth_network() {
             author: alice.clone(),
             tx_hash,
             at_height: 1,
-            timepoint: Default::default(),
+            timepoint: bridge_multisig::Pallet::<Runtime>::thischain_timepoint(),
             network_id: net_id,
         });
         assert_incoming_request_done(&state, incoming_request.clone()).unwrap();
@@ -625,7 +684,7 @@ fn should_remove_peer_in_eth_network() {
         let tx_hash = request_incoming(
             alice.clone(),
             H256::from_slice(&[3u8; 32]),
-            IncomingTransactionRequestKind::AddPeerCompat.into(),
+            IncomingTransactionRequestKind::RemovePeerCompat.into(),
             net_id,
         )
         .unwrap();
@@ -638,7 +697,7 @@ fn should_remove_peer_in_eth_network() {
                 author: alice.clone(),
                 tx_hash,
                 at_height: 3,
-                timepoint: Default::default(),
+                timepoint: bridge_multisig::Pallet::<Runtime>::thischain_timepoint(),
                 network_id: net_id,
             });
         assert!(!crate::Peers::<Runtime>::get(net_id).contains(&peer_id));
@@ -684,12 +743,11 @@ fn should_not_allow_add_and_remove_peer_only_to_authority() {
 
 #[test]
 fn should_not_allow_changing_peers_simultaneously() {
-    let mut builder = ExtBuilder::new();
-    builder.add_network(vec![], None, Some(5), Default::default());
+    let mut builder = ExtBuilder::default();
+    let net_id = builder.add_network(vec![], None, Some(5), Default::default());
     let (mut ext, state) = builder.build();
 
     ext.execute_with(|| {
-        let net_id = ETH_NETWORK_ID;
         let (_, peer_id, seed) = &state.networks[&net_id].ocw_keypairs[4];
         let public = PublicKey::from_secret_key(&SecretKey::parse_slice(&seed[..]).unwrap());
         let address = eth::public_key_to_eth_address(&public);
@@ -699,7 +757,6 @@ fn should_not_allow_changing_peers_simultaneously() {
             Some(H160::repeat_byte(12)),
             net_id,
         ));
-        approve_next_request(&state, net_id).expect("request wasn't approved");
         approve_next_request(&state, net_id).expect("request wasn't approved");
         assert_err!(
             EthBridge::remove_peer(
@@ -719,12 +776,11 @@ fn should_not_allow_changing_peers_simultaneously() {
 
 #[test]
 fn should_not_add_peer_when_peers_at_limit() {
-    let mut builder = ExtBuilder::new();
-    builder.add_network(vec![], None, Some(5), Default::default());
+    let mut builder = ExtBuilder::default();
+    let net_id = builder.add_network(vec![], None, Some(5), Default::default());
     let (mut ext, _state) = builder.build();
 
     ext.execute_with(|| {
-        let net_id = ETH_NETWORK_ID;
         let peers: std::collections::BTreeSet<AccountId> = (0..crate::MAX_PEERS)
             .map(|i| AccountId::new([i as u8; 32]))
             .collect();
@@ -819,12 +875,11 @@ fn add_peer_compat_validate_fails_when_peers_at_limit() {
 
 #[test]
 fn should_not_remove_peer_when_peers_at_minimum() {
-    let mut builder = ExtBuilder::new();
-    builder.add_network(vec![], None, Some(5), Default::default());
+    let mut builder = ExtBuilder::default();
+    let net_id = builder.add_network(vec![], None, Some(5), Default::default());
     let (mut ext, _state) = builder.build();
 
     ext.execute_with(|| {
-        let net_id = ETH_NETWORK_ID;
         let peers: std::collections::BTreeSet<AccountId> = (0..crate::MIN_PEERS)
             .map(|i| AccountId::new([i as u8; 32]))
             .collect();
@@ -914,12 +969,7 @@ fn should_not_approve_add_peer_compat_before_add_peer_is_processed() {
         let new_peer_id = signer.into_account();
         let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(&new_peer_id, 1u32.into());
         let new_peer_address = eth::public_key_to_eth_address(&public);
-        assert_ok!(EthBridge::add_peer(
-            RuntimeOrigin::root(),
-            new_peer_id,
-            new_peer_address,
-            net_id,
-        ));
+        restore_approved_peer_pair(&state, new_peer_id.clone(), new_peer_address, true);
 
         let (compat_request, compat_hash) = crate::RequestsQueue::<Runtime>::get(net_id)
             .iter()
@@ -939,8 +989,8 @@ fn should_not_approve_add_peer_compat_before_add_peer_is_processed() {
             Some(RequestStatus::Pending)
         );
 
-        approve_next_request(&state, net_id).expect("add peer request wasn't approved");
-        approve_next_request(&state, net_id).expect("add peer compat request wasn't approved");
+        settle_next_peer_request(net_id);
+        settle_next_peer_request(net_id);
     });
 }
 
@@ -958,12 +1008,7 @@ fn should_fail_add_peer_compat_without_corresponding_add_peer_request() {
         let new_peer_id = signer.into_account();
         let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(&new_peer_id, 1u32.into());
         let new_peer_address = eth::public_key_to_eth_address(&public);
-        assert_ok!(EthBridge::add_peer(
-            RuntimeOrigin::root(),
-            new_peer_id,
-            new_peer_address,
-            net_id,
-        ));
+        restore_approved_peer_pair(&state, new_peer_id.clone(), new_peer_address, true);
 
         let (compat_request, compat_hash, add_hash) = crate::RequestsQueue::<Runtime>::get(net_id)
             .into_iter()
@@ -995,6 +1040,11 @@ fn should_fail_add_peer_compat_without_corresponding_add_peer_request() {
         });
 
         assert!(approve_request(&state, compat_request, compat_hash).is_err());
+        assert_ok!(EthBridge::finalize_approved_request(
+            RuntimeOrigin::signed(AccountId::new([11; 32])),
+            net_id,
+            compat_hash
+        ));
         let expected_error: DispatchError = Error::UnknownRequest.into();
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, compat_hash),
@@ -1015,12 +1065,7 @@ fn should_not_approve_remove_peer_before_compat_request_is_processed() {
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let (_, peer_id, _) = &state.networks[&net_id].ocw_keypairs[4];
-        assert_ok!(EthBridge::remove_peer(
-            RuntimeOrigin::root(),
-            peer_id.clone(),
-            Some(H160::repeat_byte(12)),
-            net_id,
-        ));
+        restore_approved_peer_pair(&state, peer_id.clone(), H160::repeat_byte(12), false);
 
         let queue = crate::RequestsQueue::<Runtime>::get(net_id);
         let (remove_request, remove_hash) = queue
@@ -1041,8 +1086,8 @@ fn should_not_approve_remove_peer_before_compat_request_is_processed() {
             Some(RequestStatus::Pending)
         );
 
-        approve_next_request(&state, net_id).expect("compat request wasn't approved");
-        approve_next_request(&state, net_id).expect("remove request wasn't approved");
+        settle_next_peer_request(net_id);
+        settle_next_peer_request(net_id);
     });
 }
 
@@ -1055,12 +1100,7 @@ fn should_fail_remove_peer_compat_without_corresponding_remove_peer_request() {
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let (_, peer_id, _) = &state.networks[&net_id].ocw_keypairs[4];
-        assert_ok!(EthBridge::remove_peer(
-            RuntimeOrigin::root(),
-            peer_id.clone(),
-            Some(H160::repeat_byte(12)),
-            net_id,
-        ));
+        restore_approved_peer_pair(&state, peer_id.clone(), H160::repeat_byte(12), false);
 
         let (compat_request, compat_hash, remove_hash) =
             crate::RequestsQueue::<Runtime>::get(net_id)
@@ -1096,6 +1136,11 @@ fn should_fail_remove_peer_compat_without_corresponding_remove_peer_request() {
         });
 
         assert!(approve_request(&state, compat_request, compat_hash).is_err());
+        assert_ok!(EthBridge::finalize_approved_request(
+            RuntimeOrigin::signed(AccountId::new([11; 32])),
+            net_id,
+            compat_hash
+        ));
         let expected_error: DispatchError = Error::UnknownRequest.into();
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, compat_hash),
@@ -1116,12 +1161,7 @@ fn should_fail_remove_peer_without_corresponding_compat_request() {
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let (_, peer_id, _) = &state.networks[&net_id].ocw_keypairs[4];
-        assert_ok!(EthBridge::remove_peer(
-            RuntimeOrigin::root(),
-            peer_id.clone(),
-            Some(H160::repeat_byte(12)),
-            net_id,
-        ));
+        restore_approved_peer_pair(&state, peer_id.clone(), H160::repeat_byte(12), false);
 
         let (compat_hash, remove_request, remove_hash) =
             crate::RequestsQueue::<Runtime>::get(net_id)
@@ -1157,6 +1197,11 @@ fn should_fail_remove_peer_without_corresponding_compat_request() {
         });
 
         assert!(approve_request(&state, remove_request, remove_hash).is_err());
+        assert_ok!(EthBridge::finalize_approved_request(
+            RuntimeOrigin::signed(AccountId::new([11; 32])),
+            net_id,
+            remove_hash
+        ));
         let expected_error: DispatchError = Error::UnknownRequest.into();
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, remove_hash),
@@ -1181,14 +1226,20 @@ fn should_reject_add_peer_on_old_xor_contract() {
         let new_peer_id = signer.into_account();
         let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(&new_peer_id, 1u32.into());
         let new_peer_address = eth::public_key_to_eth_address(&public);
-        assert_ok!(EthBridge::add_peer(
-            RuntimeOrigin::root(),
-            new_peer_id.clone(),
-            new_peer_address,
-            net_id,
-        ));
-        approve_next_request(&state, net_id).expect("request wasn't approved");
-        approve_next_request(&state, net_id).expect("request wasn't approved");
+        restore_approved_peer_pair(&state, new_peer_id.clone(), new_peer_address, true);
+        let compat_hash = crate::RequestsQueue::<Runtime>::get(net_id)[1];
+        let (request, _) = crate::Requests::<Runtime>::get(net_id, compat_hash)
+            .unwrap()
+            .into_outgoing()
+            .unwrap();
+        let selector = *crate::contract::ADD_PEER_BY_PEER_ID
+            .get_or_init(crate::contract::init_add_peer_by_peer_fn);
+        let input = crate::requests::encode_outgoing_request_eth_call::<Runtime>(
+            selector,
+            &request,
+            compat_hash,
+        )
+        .unwrap();
 
         let tx_hash = H256([1; 32]);
         // add peer
@@ -1196,11 +1247,11 @@ fn should_reject_add_peer_on_old_xor_contract() {
             author: alice.clone(),
             hash: tx_hash,
             timepoint: Default::default(),
-            kind: IncomingTransactionRequestKind::AddPeer,
+            kind: IncomingTransactionRequestKind::AddPeerCompat,
             network_id: net_id,
         };
         let tx = Transaction {
-            input: Bytes(hex!("ca70cf6e00000000000000000000000025451a4de12dccc2d166922fa938e900fcc4ed246c47988669c11ca53e19e2f41b5bc8b7ce1188509235a6470d14fefaffc063b300000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000e000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000008900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").to_vec()),
+            input: Bytes(input),
             block_number: Some(1u64.into()),
             to: Some(types::H160(EthBridge::xor_master_contract_address().0)),
             ..Default::default()
@@ -1214,7 +1265,7 @@ fn should_reject_add_peer_on_old_xor_contract() {
 
 #[test]
 fn should_parse_remove_peer_on_old_contract() {
-    let (mut ext, _state) = ExtBuilder::default().build();
+    let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let alice = get_account_id_from_seed::<sr25519::Public>("Alice");
@@ -1226,13 +1277,26 @@ fn should_parse_remove_peer_on_old_contract() {
         let new_peer_address = eth::public_key_to_eth_address(&public);
         let tx_hash = H256([1; 32]);
         let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(&new_peer_id, 1u32.into());
-        assert_ok!(EthBridge::force_add_peer(RuntimeOrigin::root(), new_peer_id.clone(), new_peer_address, net_id));
-        assert_ok!(EthBridge::remove_peer(
+        assert_ok!(EthBridge::force_add_peer(
             RuntimeOrigin::root(),
             new_peer_id.clone(),
-            None,
-            net_id,
+            new_peer_address,
+            net_id
         ));
+        restore_approved_peer_pair(&state, new_peer_id.clone(), new_peer_address, false);
+        let compat_hash = crate::RequestsQueue::<Runtime>::get(net_id)[0];
+        let (request, _) = crate::Requests::<Runtime>::get(net_id, compat_hash)
+            .unwrap()
+            .into_outgoing()
+            .unwrap();
+        let selector = *crate::contract::REMOVE_PEER_BY_PEER_ID
+            .get_or_init(crate::contract::init_remove_peer_by_peer_fn);
+        let input = crate::requests::encode_outgoing_request_eth_call::<Runtime>(
+            selector,
+            &request,
+            compat_hash,
+        )
+        .unwrap();
 
         let incoming_request = LoadIncomingTransactionRequest::<Runtime> {
             author: alice.clone(),
@@ -1242,7 +1306,7 @@ fn should_parse_remove_peer_on_old_contract() {
             network_id: net_id,
         };
         let tx = Transaction {
-            input: Bytes(hex!("89c39baf00000000000000000000000025451a4de12dccc2d166922fa938e900fcc4ed242b1bd542bd68ef39afeee8c1d9957a9bfa53038558ce2c618859205a77d6ffce00000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000000e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").to_vec()),
+            input: Bytes(input),
             block_number: Some(1u64.into()),
             to: Some(types::H160(EthBridge::val_master_contract_address().0)),
             ..Default::default()

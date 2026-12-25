@@ -54,8 +54,6 @@ pub(crate) fn consume_transfer<AccountId: Encode>(mut resolution: HashiResolutio
 
 #[cfg(test)]
 pub(crate) const HALT_KEY: &[u8] = b":sora-nexus:recovery:bridge-halt:v1";
-#[cfg(test)]
-pub(crate) const INBOUND_CONTEXT_KEY: &[u8] = b":sora-nexus:recovery:bridge-inbound-context:v1";
 
 pub(crate) fn recovery_in_progress() -> bool {
     bridge_types::recovery::recovery_in_progress()
@@ -107,21 +105,61 @@ pub(crate) fn ensure_incoming_transaction_active<T: crate::Config>(
     Ok(())
 }
 
+/// Governed peer acknowledgments can have separate transaction and replay
+/// identities. Either identity may be held after a load or incoming was queued.
+pub(crate) fn ensure_peer_receipt_active<T: crate::Config>(
+    network: T::NetworkId,
+    tx: sp_core::H256,
+    replay_key: sp_core::H256,
+) -> Result<(), crate::Error<T>> {
+    ensure_outgoing_active::<T>(network, tx)?;
+    if replay_key != tx {
+        ensure_outgoing_active::<T>(network, replay_key)?;
+    }
+    Ok(())
+}
+
 /// Resolve incoming cancellation/status work to its original outgoing identity
 /// before any cancellation fallback or native status mutation can run.
 pub(crate) fn ensure_incoming_active<T: crate::Config>(
     request: &crate::requests::IncomingRequest<T>,
 ) -> Result<(), crate::Error<T>> {
+    ensure_incoming_active_with_key(request, || request.replay_key())
+}
+
+pub(super) fn ensure_incoming_active_with_key<T: crate::Config>(
+    request: &crate::requests::IncomingRequest<T>,
+    peer_replay_key: impl FnOnce() -> sp_core::H256,
+) -> Result<(), crate::Error<T>> {
     match request {
+        crate::requests::IncomingRequest::DepositLog(request, pos) => {
+            ensure!(!recovery_in_progress(), crate::Error::<T>::RecoveryHalted);
+            ensure_ordinary_transfer_source::<T>(&request.from)?;
+            ensure_outgoing_active::<T>(request.network_id, request.tx_hash)?;
+            ensure_outgoing_active::<T>(request.network_id, pos.replay_key(request.tx_hash))
+        }
         crate::requests::IncomingRequest::Transfer(request) => {
+            if !maintenance_inbound_active::<T>() {
+                ensure!(
+                    !crate::DepositFirstLog::<T>::contains_key(request.network_id, request.tx_hash),
+                    crate::Error::<T>::RequestIsAlreadyRegistered
+                );
+            }
             ensure_ordinary_transfer_source::<T>(&request.from)?;
             ensure_incoming_transaction_active::<T>(request.network_id, request.tx_hash)
+        }
+        crate::requests::IncomingRequest::ChangePeers(_)
+        | crate::requests::IncomingRequest::ChangePeersCompat(_) => {
+            ensure_peer_receipt_active::<T>(request.network_id(), request.hash(), peer_replay_key())
         }
         crate::requests::IncomingRequest::CancelOutgoingRequest(request) => {
             ensure_outgoing_active::<T>(request.network_id, request.outgoing_request_hash)
         }
         crate::requests::IncomingRequest::MarkAsDone(request) => {
-            ensure_outgoing_active::<T>(request.network_id, request.outgoing_request_hash)
+            crate::Pallet::<T>::ensure_val_approval_or_settlement(
+                request.network_id,
+                request.outgoing_request_hash,
+            )
         }
         _ => Ok(()),
     }
@@ -156,7 +194,26 @@ pub(crate) fn ensure_request_active<T: crate::Config>(
         crate::requests::OffchainRequest::LoadIncoming(
             crate::requests::LoadIncomingRequest::Meta(request, _),
         ) if request.kind == crate::requests::IncomingMetaRequestKind::MarkAsDone => {
-            ensure_outgoing_active::<T>(request.network_id, request.hash)
+            crate::Pallet::<T>::ensure_val_approval_or_settlement(request.network_id, request.hash)
+        }
+        crate::requests::OffchainRequest::LoadIncoming(
+            crate::requests::LoadIncomingRequest::DepositLog(load, pos)
+            | crate::requests::LoadIncomingRequest::LegacyDepositLog(load, pos, _),
+        ) => {
+            ensure!(!recovery_in_progress(), crate::Error::<T>::RecoveryHalted);
+            ensure_outgoing_active::<T>(load.network_id, load.hash)?;
+            ensure_outgoing_active::<T>(load.network_id, pos.replay_key(load.hash))
+        }
+        crate::requests::OffchainRequest::LoadIncoming(
+            crate::requests::LoadIncomingRequest::Transaction(load),
+        ) if matches!(
+            load.kind,
+            crate::requests::IncomingTransactionRequestKind::TransferAt(_)
+        ) =>
+        {
+            ensure!(!recovery_in_progress(), crate::Error::<T>::RecoveryHalted);
+            ensure_outgoing_active::<T>(load.network_id, load.hash)?;
+            ensure_outgoing_active::<T>(load.network_id, request.hash())
         }
         crate::requests::OffchainRequest::LoadIncoming(
             crate::requests::LoadIncomingRequest::Transaction(request),
@@ -168,6 +225,10 @@ pub(crate) fn ensure_request_active<T: crate::Config>(
         {
             ensure_incoming_transaction_active::<T>(request.network_id, request.hash)
         }
+        crate::requests::OffchainRequest::LoadIncoming(
+            crate::requests::LoadIncomingRequest::PeerChange(load, _)
+            | crate::requests::LoadIncomingRequest::GovernedPeerChange(load, _),
+        ) => ensure_peer_receipt_active::<T>(load.network_id, load.hash, request.hash()),
         crate::requests::OffchainRequest::LoadIncoming(_) => Ok(()),
     }
 }

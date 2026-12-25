@@ -101,6 +101,7 @@ impl system::Config for Test {
 }
 
 impl data_signer::Config for Test {
+    type ApprovalGuard = ();
     type OutboundChannel = TestOutboundChannel;
     type CallOrigin = TestCallOrigin;
     type UnsignedPriority = TestUnsignedPriority;

@@ -1,4 +1,4 @@
-//! Offline acceptance test using the published spec 142 Wasm, a real confirmed
+//! Offline acceptance tests using a pinned runtime artifact, a real confirmed
 //! Deposit receipt and proven asset/contract storage. Peers, signing keys, pool
 //! and remaining chain state belong to the disposable mainnet test fixture.
 
@@ -38,6 +38,25 @@ fn response(url: &str, method: &str, params: Value, result: Value) -> PendingReq
     }
 }
 
+// A node discards the worker's on-chain overlay after each invocation. It
+// retains local storage and submitted pool transactions across blocks.
+fn execute_worker(
+    executor: &sc_executor::WasmExecutor<crate::service::HostFunctions>,
+    wasm: &[u8],
+    ext: &mut sp_io::TestExternalities,
+    header: &Header,
+) {
+    ext.execute_with(sp_io::storage::start_transaction);
+    crate::ocw_only_halt_wasm_tests::execute(
+        executor,
+        wasm,
+        ext,
+        "OffchainWorkerApi_offchain_worker",
+        &header.encode(),
+    );
+    ext.execute_with(sp_io::storage::rollback_transaction);
+}
+
 #[test]
 #[ignore = "requires a pinned public receipt/storage fixture and published spec 142 Wasm"]
 fn spec142_priority_pass_checks_the_receipt_and_submits_a_canonical_import_only_to_the_test_pool() {
@@ -57,6 +76,8 @@ enum ScanCase {
     ProviderCooldown,
     ProviderProbe,
     LargeProviderProbe,
+    HistoricalWithdrawal,
+    WalletBatch,
 }
 
 #[test]
@@ -76,7 +97,74 @@ fn spec142_continuation_obeys_confirmations_and_rejects_a_replaced_receipt() {
     }
 }
 
+#[test]
+#[ignore = "requires the independently pinned spec 144 Wasm and public receipt/storage fixture"]
+fn spec144_worker_authenticates_a_confirmed_deposit_and_rejects_replaced_or_early_receipts() {
+    let executor = sc_executor::WasmExecutor::<crate::service::HostFunctions>::builder().build();
+    for case in [
+        ScanCase::Confirmed,
+        ScanCase::ReplacedReceipt,
+        ScanCase::BeforeConfirmations,
+    ] {
+        run_receipt_fixture(0, case, true, &executor);
+    }
+}
+
+/// Extend the pinned receipt with a synthetic identical payment to the same disposable account.
+/// This exercises two independent imports against the exact candidate Wasm.
+#[test]
+#[ignore = "requires the independently pinned spec 144 Wasm and public receipt/storage fixture"]
+fn spec144_batch_deposit_quorum_credits_each_receipt_log_once() {
+    let executor = sc_executor::WasmExecutor::<crate::service::HostFunctions>::builder().build();
+    run_receipt_fixture(0, ScanCase::WalletBatch, true, &executor);
+}
+
+#[test]
+#[ignore = "requires the independently pinned spec 144 Wasm"]
+fn spec144_backfills_both_paid_hashi_withdrawals_through_quorum() {
+    let cases: [Value; 2] = serde_json::from_str(include_str!(
+        "test-data/paid-hashi-withdrawals-spec142.json"
+    ))
+    .unwrap();
+    let executor = sc_executor::WasmExecutor::<crate::service::HostFunctions>::builder().build();
+    let payments = [
+        (
+            "0x7e0869e4ac5c747ede0a3f0274e1ee82d4626e3f48768d1ebcbd9523fef77b94",
+            "0x366e892a3866cc4ef5ca33ff37e7b1b0792f9a582d8e9947bc81d0a2dc0b1d43",
+        ),
+        (
+            "0x928376233a160f5773b472be734bbfead25c409ceb168795f8c74319ba9f4f92",
+            "0x96ce35ccb0e8abdf856ae57d82bd1e4bbbb3633da2425fc9e2071c325d0600b4",
+        ),
+    ];
+    for (fixture, (request, transaction)) in cases.into_iter().zip(payments) {
+        assert_eq!(fixture["outgoingHash"], request);
+        assert_eq!(fixture["log"]["data"], request);
+        assert_eq!(fixture["receipt"]["transactionHash"], transaction);
+        assert_eq!(fixture["receipt"]["status"], "0x1");
+        assert_eq!(
+            fixture["log"]["address"],
+            "0x313416870a4da6f12505a550b67bb73c8e21d5d3"
+        );
+        assert_eq!(
+            fixture["nativeHash"],
+            "0xf4faf3f433df86ea0ef63eefe5362e475a245e085b951ffd3b1c9c272d7e7981"
+        );
+        check_recorded_event(&fixture, 1, ScanCase::HistoricalWithdrawal, true, &executor);
+    }
+}
+
 fn check_canonical_import(history_offset: i64, case: ScanCase) {
+    let executor = sc_executor::WasmExecutor::<crate::service::HostFunctions>::builder().build();
+    run_receipt_fixture(history_offset, case, false, &executor);
+}
+
+fn run_receipt_fixture(
+    history_offset: i64,
+    case: ScanCase,
+    candidate: bool,
+    executor: &sc_executor::WasmExecutor<crate::service::HostFunctions>,
+) {
     let path =
         std::env::var("SORA_HASHI_PRIORITY_FIXTURE").expect("path to reviewed offline fixture");
     let data = std::fs::read(path).unwrap();
@@ -87,6 +175,16 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
     .unwrap();
     assert_eq!(H256(sp_io::hashing::sha2_256(&data)), pin);
     let fixture: Value = serde_json::from_slice(&data).unwrap();
+    check_recorded_event(&fixture, history_offset, case, candidate, executor);
+}
+
+fn check_recorded_event(
+    fixture: &Value,
+    history_offset: i64,
+    case: ScanCase,
+    candidate: bool,
+    executor: &sc_executor::WasmExecutor<crate::service::HostFunctions>,
+) {
     let recorded_header: Header = serde_json::from_value(fixture["header"].clone()).unwrap();
     assert_eq!(
         recorded_header.hash(),
@@ -111,11 +209,21 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
     )
     .unwrap();
     let wasm = std::fs::read(std::env::var("SORA_OCW_ONLY_WASM").unwrap()).unwrap();
-    assert_eq!(
-        H256(sp_io::hashing::blake2_256(&wasm)),
+    let expected_code = if candidate {
+        H256::from_str(
+            &std::env::var("SORA_OCW_ONLY_WASM_BLAKE2")
+                .expect("independently sealed candidate digest"),
+        )
+        .unwrap()
+    } else {
         H256::from_str("d601b781566850086b9341552bcde75b43902665a01fc94897da2adf3cac9a26").unwrap()
-    );
-    let (mut ext, peers, _) = crate::ocw_only_halt_wasm_tests::setup(&wasm);
+    };
+    assert_eq!(H256(sp_io::hashing::blake2_256(&wasm)), expected_code);
+    let (mut ext, peers, user) = if candidate {
+        crate::ocw_only_halt_wasm_tests::setup_with_public_policy(&wasm)
+    } else {
+        crate::ocw_only_halt_wasm_tests::setup(&wasm)
+    };
     let (acknowledgement, guardian, parent) = ext.execute_with(|| {
         for (entry, key) in fixture["storage"].as_array().unwrap().iter().zip(&keys) {
             let actual = values[key].as_ref().unwrap();
@@ -216,6 +324,19 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
         db.set(STORAGE_PREFIX, key, &value);
     }
 
+    let withdrawal_page_key = format!(
+        "eth-bridge-ocw::withdrawal-backfill-v1-0-{}",
+        fixture["log"]["address"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x")
+    );
+    if case == ScanCase::HistoricalWithdrawal {
+        // This is the persisted page after seven ordinary scan passes. The
+        // next worker pass must read history without moving its live cursor.
+        let page = (Some(target), None::<u64>, 4096u64, 32u8, 0u8).encode();
+        db.set(STORAGE_PREFIX, withdrawal_page_key.as_bytes(), &page);
+    }
     let (points, boundary) = if case == ScanCase::Point {
         (vec![target], None)
     } else {
@@ -263,7 +384,8 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
     }
     let observation = plan.clone();
     let progress_key = plan.progress_key().to_vec();
-    let passes = crate::guardian_halt::worker_guard::WorkerPasses::new(Some(plan));
+    let passes =
+        crate::guardian_halt::worker_guard::WorkerPasses::new((!candidate).then_some(plan));
     let (offchain, state) = TestOffchainExt::new();
     let (pool, pool_state) = TestTransactionPoolExt::new();
     ext.register_extension(passes.test_extension(db.clone()));
@@ -271,8 +393,39 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
     ext.register_extension(TransactionPoolExt::new(pool));
     ext.register_extension(KeystoreExt(Arc::new(keystore)));
     ext.register_extension(crate::bridge_local_quarantine::extension());
-    let log = &fixture["log"];
-    let receipt = &fixture["receipt"];
+    let mut log = fixture["log"].clone();
+    let mut receipt = fixture["receipt"].clone();
+    let mut page = vec![log.clone()];
+    if case == ScanCase::WalletBatch {
+        use sp_core::Pair;
+        use sp_runtime::traits::IdentifyAccount;
+        let recipient = sp_runtime::MultiSigner::from(peers[1].public()).into_account();
+        let tx = json!(H256::repeat_byte(0xad));
+        let mut data = recorded_bytes(&log["data"]);
+        data[..32].copy_from_slice(&recipient.encode());
+        log["data"] = json!(Bytes(data));
+        log["transactionHash"] = tx.clone();
+        receipt["transactionHash"] = tx.clone();
+        let logs = receipt["logs"].as_array_mut().unwrap();
+        assert_eq!(
+            logs.len(),
+            2,
+            "the reference receipt contains ERC20 Transfer then Deposit"
+        );
+        logs[0]["transactionHash"] = tx;
+        logs[1] = log.clone();
+        let mut second = log.clone();
+        let first_index = u64::from_str_radix(
+            log["logIndex"].as_str().unwrap().trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        second["logIndex"] = json!(format!("{:#x}", first_index + 1));
+        logs.push(second.clone());
+        page = vec![log.clone(), second];
+    }
+    let log = &log;
+    let receipt = &receipt;
     assert_eq!(receipt["transactionHash"], log["transactionHash"]);
     let eth_height = match case {
         ScanCase::Point => target + 10_000,
@@ -283,7 +436,17 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
         }
         _ => target + 30,
     };
-    let filter = json!([{"address":log["address"],"fromBlock":log["blockNumber"],"toBlock":format!("{:#x}",target + requested - 1),"topics":log["topics"]}]);
+    let topics = if candidate {
+        json!([[log["topics"][0], eth_bridge::WITHDRAWAL_TOPIC]])
+    } else {
+        log["topics"].clone()
+    };
+    let filter = json!([{"address":log["address"],"fromBlock":log["blockNumber"],"toBlock":format!("{:#x}",target + requested - 1),"topics":topics}]);
+    let filter = if case == ScanCase::HistoricalWithdrawal {
+        json!([{"address":log["address"], "fromBlock":format!("{:#x}", target - 4095), "toBlock":log["blockNumber"], "topics":log["topics"]}])
+    } else {
+        filter
+    };
     let mut expected = vec![
         response(
             native_url,
@@ -309,7 +472,12 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
         if case == ScanCase::ReplacedReceipt {
             observed["blockHash"] = json!(H256::repeat_byte(97));
         }
-        expected.push(response(ethereum_url, "eth_getLogs", filter, json!([log])));
+        expected.push(response(
+            ethereum_url,
+            "eth_getLogs",
+            filter.clone(),
+            json!(page),
+        ));
         expected.push(response(
             ethereum_url,
             "eth_getTransactionReceipt",
@@ -321,17 +489,36 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
         state.write().expect_request(request);
     }
 
-    let executor = sc_executor::WasmExecutor::<crate::service::HostFunctions>::builder().build();
-    crate::ocw_only_halt_wasm_tests::execute(
-        &executor,
-        &wasm,
-        &mut ext,
-        "OffchainWorkerApi_offchain_worker",
-        &header.encode(),
-    );
+    if candidate
+        && matches!(
+            case,
+            ScanCase::Confirmed | ScanCase::WalletBatch | ScanCase::HistoricalWithdrawal
+        )
+    {
+        let raw = crate::ocw_only_halt_wasm_tests::execute(
+            executor,
+            &wasm,
+            &mut ext,
+            "Core_version",
+            &[],
+        );
+        assert_eq!(
+            sc_executor::RuntimeVersion::decode_all(&mut &raw[..])
+                .unwrap()
+                .spec_version,
+            144
+        );
+    }
+    execute_worker(executor, &wasm, &mut ext, &header);
     assert_eq!(
         OffchainStorage::get(&db, STORAGE_PREFIX, &cursor),
-        Some(history.encode())
+        Some(
+            (history
+                + u64::from(
+                    candidate && matches!(case, ScanCase::Confirmed | ScanCase::WalletBatch)
+                ))
+            .encode()
+        )
     );
     let metric = |key: &[u8]| {
         OffchainStorage::get(&db, STORAGE_PREFIX, key)
@@ -347,7 +534,9 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
         Some(1),
         "fixture marker, membership and primary cursor"
     );
-    if case == ScanCase::Point {
+    if candidate {
+        assert!(OffchainStorage::get(&db, STORAGE_PREFIX, &progress_key).is_none());
+    } else if case == ScanCase::Point {
         assert!(OffchainStorage::get(&db, STORAGE_PREFIX, &progress_key).is_some());
     } else {
         assert_eq!(
@@ -378,12 +567,36 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
         Some(eth_height),
         "Ethereum height HTTP"
     );
-    drop(ext);
-    drop(state); // SDK reports any expected HTTP calls that the runtime did not make.
+    // The mock HTTP state reports any unused expected requests when the fixture drops.
     let pending = pool_state.read();
+    if case == ScanCase::WalletBatch {
+        assert_eq!(
+            pending.transactions.len(),
+            2,
+            "one worker proposal per payment"
+        );
+        let transactions = pending
+            .transactions
+            .iter()
+            .map(|bytes| UncheckedExtrinsic::decode_all(&mut &bytes[..]).unwrap())
+            .collect::<Vec<_>>();
+        drop(pending);
+        settle_wallet_batch(
+            executor,
+            &wasm,
+            &mut ext,
+            &peers,
+            &user,
+            fixture,
+            log,
+            transactions,
+        );
+        return;
+    }
     if !matches!(
         case,
-        ScanCase::Point
+        ScanCase::HistoricalWithdrawal
+            | ScanCase::Point
             | ScanCase::Confirmed
             | ScanCase::ProviderCooldown
             | ScanCase::ProviderProbe
@@ -394,6 +607,136 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
     }
     assert_eq!(pending.transactions.len(), 1);
     let xt = UncheckedExtrinsic::decode_all(&mut &pending.transactions[0][..]).unwrap();
+    let sp_runtime::generic::Preamble::Signed(who, signature, extra) = &xt.preamble else {
+        panic!("expected a signed Hashi proposal");
+    };
+    if candidate {
+        use sp_runtime::traits::{IdentifyAccount, Verify};
+        assert_eq!(who, &sp_runtime::MultiSigner::from(signer).into_account());
+        ext.execute_with(|| {
+            let payload =
+                framenode_runtime::SignedPayload::new(xt.function.clone(), extra.clone()).unwrap();
+            assert!(payload.using_encoded(|bytes| signature.verify(bytes, who)));
+        });
+    }
+    if case == ScanCase::HistoricalWithdrawal {
+        use eth_bridge::requests::{IncomingRequest, RequestStatus};
+        use framenode_runtime::Runtime;
+        let hash: H256 = serde_json::from_value(fixture["outgoingHash"].clone()).unwrap();
+        let status = || eth_bridge::RequestStatuses::<Runtime>::get(0, hash);
+        assert_eq!(
+            ext.execute_with(status),
+            Some(RequestStatus::ApprovalsReady)
+        );
+        let RuntimeCall::BridgeMultisig(bridge_multisig::Call::as_multi { call, .. }) =
+            &xt.function
+        else {
+            panic!("expected threshold acknowledgment");
+        };
+        let RuntimeCall::EthBridge(eth_bridge::Call::import_incoming_request {
+            load_incoming_request,
+            incoming_request_result: Ok(IncomingRequest::MarkAsDone(mark)),
+        }) = RuntimeCall::decode_all(&mut call.as_slice()).unwrap()
+        else {
+            panic!("expected a paid-withdrawal acknowledgment");
+        };
+        assert_eq!(mark.outgoing_request_hash, hash);
+        assert_eq!(mark.initial_request_hash, load_incoming_request.hash());
+        assert_eq!(mark.at_height, target);
+        let timepoint = framenode_runtime::BridgeMultisig::sidechain_timepoint(
+            target,
+            u32::from_str_radix(
+                log["transactionIndex"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("0x")
+                    .unwrap(),
+                16,
+            )
+            .unwrap(),
+        );
+        assert_eq!(mark.timepoint, timepoint);
+        let call = xt.function.clone();
+        drop(pending);
+        assert_eq!(
+            crate::ocw_only_halt_wasm_tests::apply(executor, &wasm, &mut ext, xt),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            ext.execute_with(status),
+            Some(RequestStatus::ApprovalsReady)
+        );
+        for peer in &peers[1..] {
+            let tx = ext
+                .execute_with(|| crate::ocw_only_halt_wasm_tests::signed(call.clone(), peer, peer));
+            assert_eq!(
+                crate::ocw_only_halt_wasm_tests::apply(executor, &wasm, &mut ext, tx),
+                Ok(Ok(()))
+            );
+        }
+        assert_eq!(ext.execute_with(status), Some(RequestStatus::Done));
+        // Revisit the same historical page after settlement. A completed
+        // outgoing cannot produce another receipt request or signed proposal,
+        // even for a worker with no memory of its first submission.
+        db.remove(STORAGE_PREFIX, eth_bridge::STORAGE_PENDING_TRANSACTIONS_KEY);
+        db.set(
+            STORAGE_PREFIX,
+            withdrawal_page_key.as_bytes(),
+            &(Some(target), None::<u64>, 4096u64, 32u8, 0u8).encode(),
+        );
+        let root = ext.execute_with(|| {
+            H256::from_slice(&sp_io::storage::root(sp_core::storage::StateVersion::V1))
+        });
+        let replay = Header::new(
+            *header.number(),
+            H256::zero(),
+            root,
+            *header.parent_hash(),
+            Default::default(),
+        );
+        // The first backfill also scheduled a pending-multisig check. Let the
+        // normal worker spend that turn before it revisits the historical page.
+        for read_page in [false, true] {
+            for request in [
+                response(
+                    native_url,
+                    "chain_getFinalizedHead",
+                    Value::Null,
+                    json!(replay.hash()),
+                ),
+                response(
+                    native_url,
+                    "chain_getHeader",
+                    json!([replay.hash()]),
+                    json!({"number":format!("{:#x}", replay.number())}),
+                ),
+                response(
+                    ethereum_url,
+                    "eth_blockNumber",
+                    Value::Null,
+                    json!(format!("{eth_height:#x}")),
+                ),
+            ] {
+                state.write().expect_request(request);
+            }
+            if read_page {
+                state.write().expect_request(response(
+                    ethereum_url,
+                    "eth_getLogs",
+                    filter.clone(),
+                    json!([log]),
+                ));
+            }
+            execute_worker(executor, &wasm, &mut ext, &replay);
+        }
+        assert_eq!(pool_state.read().transactions.len(), 1);
+        assert_eq!(ext.execute_with(status), Some(RequestStatus::Done));
+        assert_eq!(
+            OffchainStorage::get(&db, STORAGE_PREFIX, &cursor),
+            Some(history.encode())
+        );
+        return;
+    }
     let RuntimeCall::BridgeMultisig(bridge_multisig::Call::as_multi { call, .. }) = xt.function
     else {
         panic!("expected the ordinary multisig proposal")
@@ -430,5 +773,151 @@ fn check_canonical_import(history_offset: i64, case: ScanCase) {
             .unwrap()
             .parse::<u128>()
             .unwrap()
+    );
+}
+
+fn settle_wallet_batch(
+    executor: &sc_executor::WasmExecutor<crate::service::HostFunctions>,
+    wasm: &[u8],
+    ext: &mut sp_io::TestExternalities,
+    peers: &[sp_core::ecdsa::Pair],
+    user: &sp_core::ecdsa::Pair,
+    fixture: &Value,
+    log: &Value,
+    transactions: Vec<UncheckedExtrinsic>,
+) {
+    use crate::ocw_only_halt_wasm_tests::{apply, signed};
+    use common::{AssetInfoProvider, AssetRegulator};
+    use eth_bridge::requests::{
+        DepositPosition, IncomingRequest, IncomingTransactionRequestKind, LoadIncomingRequest,
+        OffchainRequest, RequestStatus,
+    };
+    use framenode_runtime::{AccountId, AssetId, Assets, BridgeProxy, Permissions, Runtime};
+    use sp_core::Pair;
+    use sp_runtime::traits::IdentifyAccount;
+
+    let raw: H256 = serde_json::from_value(log["transactionHash"].clone()).unwrap();
+    let who = sp_runtime::MultiSigner::from(peers[1].public()).into_account();
+    let asset =
+        AssetId::decode_all(&mut &recorded_bytes(&fixture["expectedTransfer"]["asset"])[..])
+            .unwrap();
+    let amount: u128 = fixture["expectedTransfer"]["amount"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let network = bridge_types::GenericNetworkId::EVMLegacy(0);
+    let keys = [raw, eth_bridge::requests::deposit_log_key(raw, 2)];
+    let balances = || {
+        (
+            Assets::free_balance(&asset, &who).unwrap(),
+            Assets::total_issuance(&asset).unwrap(),
+            BridgeProxy::locked_assets(network, asset),
+        )
+    };
+    let before = ext.execute_with(|| {
+        // The pinned proof supplies asset metadata and registry mappings. Complete
+        // the disposable genesis fixture with a local owner and bridge mint permission.
+        let bridge = eth_bridge::BridgeAccount::<Runtime>::get(0).unwrap();
+        framenode_runtime::assets::AssetOwners::<Runtime>::insert(asset, &bridge);
+        <Permissions as AssetRegulator<AccountId, AssetId>>::assign_permission(
+            &bridge,
+            &asset,
+            &common::permissions::MINT,
+        )
+        .unwrap();
+        balances()
+    });
+    let public = RuntimeCall::EthBridge(eth_bridge::Call::request_from_sidechain {
+        eth_tx_hash: raw,
+        kind: IncomingTransactionRequestKind::TransferAt(2).into(),
+        network_id: 0,
+    });
+    let hint = ext.execute_with(|| signed(public, user, user));
+    assert_eq!(apply(executor, wasm, ext, hint), Ok(Ok(())));
+    let mut calls = Vec::new();
+    for (i, xt) in transactions.into_iter().enumerate() {
+        let wrapped = xt.function.clone();
+        let RuntimeCall::BridgeMultisig(bridge_multisig::Call::as_multi { call, .. }) = &wrapped
+        else {
+            panic!("expected a worker multisig proposal");
+        };
+        let RuntimeCall::EthBridge(eth_bridge::Call::import_incoming_request {
+            load_incoming_request,
+            incoming_request_result: Ok(incoming),
+        }) = RuntimeCall::decode_all(&mut call.as_slice()).unwrap()
+        else {
+            panic!("expected a canonical import");
+        };
+        let pos = DepositPosition {
+            first: 1,
+            index: i as u32 + 1,
+        };
+        assert!(
+            matches!(&load_incoming_request, LoadIncomingRequest::DepositLog(_, actual) if *actual == pos)
+        );
+        assert!(
+            matches!(&incoming, IncomingRequest::DepositLog(row, actual) if *actual == pos && row.tx_hash == raw && row.to == who && row.asset_id == asset && row.amount == amount)
+        );
+        assert_eq!(load_incoming_request.hash(), keys[i]);
+        let native = OffchainRequest::incoming(incoming).hash();
+        assert_eq!(apply(executor, wasm, ext, xt), Ok(Ok(())));
+        assert_eq!(ext.execute_with(balances), before);
+        calls.push((wrapped, keys[i], native));
+    }
+    let mut credited = 0;
+    for (wrapped, key, native) in calls.iter().rev() {
+        for (i, peer) in peers[1..].iter().enumerate() {
+            let vote = ext.execute_with(|| signed(wrapped.clone(), peer, peer));
+            assert_eq!(apply(executor, wasm, ext, vote), Ok(Ok(())));
+            if i == 0 {
+                assert_eq!(
+                    ext.execute_with(balances),
+                    (
+                        before.0 + credited,
+                        before.1 + credited,
+                        before.2 + credited
+                    )
+                );
+            }
+        }
+        credited += amount;
+        assert_eq!(
+            ext.execute_with(balances),
+            (
+                before.0 + credited,
+                before.1 + credited,
+                before.2 + credited
+            )
+        );
+        ext.execute_with(|| {
+            assert_eq!(eth_bridge::DepositFirstLog::<Runtime>::get(0, raw), Some(1));
+            assert_eq!(
+                eth_bridge::LoadToIncomingRequestHash::<Runtime>::get(0, key),
+                *native
+            );
+            assert_eq!(
+                eth_bridge::RequestStatuses::<Runtime>::get(0, native),
+                Some(RequestStatus::Done)
+            );
+            assert_eq!(BridgeProxy::sender(network, key), Some(who.clone()));
+            let row = BridgeProxy::transactions((network, who.clone()), key).unwrap();
+            assert_eq!(row.asset_id(), &asset);
+            assert_eq!(row.amount(), amount);
+            assert_eq!(row.status(), bridge_types::types::MessageStatus::Done);
+            let from: sp_core::H160 =
+                serde_json::from_value(fixture["receipt"]["from"].clone()).unwrap();
+            assert_eq!(row.source(), &bridge_types::GenericAccount::EVM(from));
+        });
+        let duplicate = ext.execute_with(|| signed(wrapped.clone(), &peers[0], &peers[0]));
+        assert_ne!(apply(executor, wasm, ext, duplicate), Ok(Ok(())));
+    }
+    assert_eq!(
+        ext.execute_with(balances),
+        (
+            before.0 + 2 * amount,
+            before.1 + 2 * amount,
+            before.2 + 2 * amount
+        )
     );
 }

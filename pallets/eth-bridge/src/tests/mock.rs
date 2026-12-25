@@ -460,6 +460,20 @@ fn push_json_rpc_response<T: Serialize>(value: T) {
     push_response(serde_json::to_vec(&json_rpc_response).unwrap());
 }
 
+pub(crate) fn receipt_for_log(log: &crate::types::Log) -> crate::types::TransactionReceipt {
+    crate::types::TransactionReceipt {
+        transaction_hash: log.transaction_hash.unwrap(),
+        transaction_index: log.transaction_index.unwrap(),
+        block_hash: log.block_hash,
+        block_number: log.block_number,
+        from: crate::types::H160::repeat_byte(1),
+        to: Some(log.address),
+        logs: vec![log.clone()],
+        status: Some(1.into()),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn push_global_json_rpc_response<T: Serialize>(value: T) {
     push_json_rpc_response(value);
 }
@@ -470,6 +484,15 @@ pub(crate) fn push_global_raw_response(value: &[u8]) {
 
 pub(crate) fn push_global_http_failure() {
     RESPONSES.with(|responses| responses.borrow_mut().push(None));
+}
+
+pub(crate) fn mock_finalized_head(
+    number: BlockNumber,
+) -> crate::offchain::FinalizedHead<BlockNumber> {
+    let hash = H256::from_low_u64_be(number);
+    // Executive records the worker's known header hash before invoking the pallet hook.
+    frame_system::BlockHash::<Runtime>::insert(number, hash);
+    crate::offchain::FinalizedHead { number, hash }
 }
 
 pub struct State {
@@ -553,10 +576,10 @@ impl State {
         dispatch_txs: bool,
         via_hook: bool,
     ) {
-        let finalized_block_hash = H256([0; 32]);
+        let sub_block_number = frame_system::Pallet::<Runtime>::block_number();
+        let finalized_block_hash = mock_finalized_head(finalized_thischain_height).hash;
         // Thischain finalized head.
         push_json_rpc_response(finalized_block_hash);
-        let sub_block_number = frame_system::Pallet::<Runtime>::block_number();
         frame_system::Pallet::<Runtime>::set_block_number(sub_block_number + 1);
         // Thischain finalized header.
         push_json_rpc_response(SubstrateHeaderLimited {

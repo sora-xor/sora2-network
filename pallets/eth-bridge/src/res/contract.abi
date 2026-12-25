@@ -219,11 +219,6 @@
     {
         "inputs": [
             {
-                "internalType": "address",
-                "name": "thisContractAddress",
-                "type": "address"
-            },
-            {
                 "internalType": "bytes32",
                 "name": "salt",
                 "type": "bytes32"
@@ -422,11 +417,6 @@
     },
     {
         "inputs": [
-            {
-                "internalType": "address",
-                "name": "thisContractAddress",
-                "type": "address"
-            },
             {
                 "internalType": "bytes32",
                 "name": "salt",

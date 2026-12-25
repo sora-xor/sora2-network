@@ -28,7 +28,7 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use crate::contract::{functions, MethodId, FUNCTIONS};
+use crate::contract::MethodId;
 use crate::offchain::SignatureParams;
 use crate::requests::Assets;
 use crate::{
@@ -134,46 +134,40 @@ impl<T: Config> IncomingChangePeers<T> {
     /// bridge multisig account and to the peers set (if `added` is true), otherwise does nothing,
     /// because the peer was removed early (in the corresponding outgoing request). Finally, it
     /// cleans the pending peer value.
+    #[frame_support::transactional]
     pub fn finalize(&self) -> Result<H256, DispatchError> {
         let pending_peer =
             crate::PendingPeer::<T>::get(self.network_id).ok_or(Error::<T>::NoPendingPeer)?;
-        if !self.removed {
-            ensure!(
-                &pending_peer
-                    == self
-                        .peer_account_id
-                        .as_ref()
-                        .ok_or(Error::<T>::UnknownPeerAddress)?,
-                Error::<T>::WrongPendingPeer
-            );
-        }
+        let peer = self
+            .peer_account_id
+            .as_ref()
+            .ok_or(Error::<T>::UnknownPeerAddress)?;
+        ensure!(&pending_peer == peer, Error::<T>::WrongPendingPeer);
         let is_eth_network = self.network_id == T::GetEthNetworkId::get();
-        let eth_sync_peers_opt = if is_eth_network {
+        let governed_ready = if is_eth_network {
+            crate::Pallet::<T>::record_val_peer_ack(self.network_id, false)?
+        } else {
+            None
+        };
+        let eth_sync_peers_opt = if is_eth_network && governed_ready.is_none() {
             let mut eth_sync_peers: EthPeersSync = crate::PendingEthPeersSync::<T>::get();
             eth_sync_peers.bridge_ready();
             Some(eth_sync_peers)
         } else {
             None
         };
-        let is_ready = eth_sync_peers_opt
-            .as_ref()
-            .map(|x| x.is_ready())
+        let is_ready = governed_ready
+            .or_else(|| eth_sync_peers_opt.as_ref().map(|x| x.is_ready()))
             .unwrap_or(true);
         if is_ready {
             if self.removed {
-                if let Some(peer) = &self.peer_account_id {
-                    frame_system::Pallet::<T>::dec_consumers(peer);
-                }
+                frame_system::Pallet::<T>::dec_consumers(peer);
             } else {
                 ensure!(
                     crate::Peers::<T>::get(self.network_id).len() < MAX_PEERS,
                     Error::<T>::CantAddMorePeers
                 );
-                let account_id = self
-                    .peer_account_id
-                    .as_ref()
-                    .ok_or(Error::<T>::UnknownPeerAddress)?
-                    .clone();
+                let account_id = peer.clone();
                 let bridge_account = crate::Pallet::<T>::bridge_account(self.network_id)
                     .ok_or(Error::<T>::UnknownNetwork)?;
                 bridge_multisig::Pallet::<T>::add_signatory(
@@ -183,7 +177,11 @@ impl<T: Config> IncomingChangePeers<T> {
                 .map_err(|e| e.error)?;
                 crate::Peers::<T>::mutate(self.network_id, |set| set.insert(account_id));
             }
-            crate::PendingPeer::<T>::take(self.network_id);
+            crate::PendingPeer::<T>::remove(self.network_id);
+            crate::PendingPeerOperation::<T>::remove(self.network_id, false);
+            if is_eth_network {
+                crate::PendingPeerOperation::<T>::remove(self.network_id, true);
+            }
         }
         if let Some(mut eth_sync_peers) = eth_sync_peers_opt {
             if is_ready {
@@ -234,6 +232,7 @@ impl<T: Config> IncomingChangePeersCompat<T> {
         Ok(())
     }
 
+    #[frame_support::transactional]
     pub fn finalize(&self) -> Result<H256, DispatchError> {
         self.validate()?;
         let pending_peer =
@@ -243,7 +242,12 @@ impl<T: Config> IncomingChangePeersCompat<T> {
             Error::<T>::WrongPendingPeer
         );
         let is_eth_network = self.network_id == T::GetEthNetworkId::get();
-        let eth_sync_peers_opt = if is_eth_network {
+        let governed_ready = if is_eth_network {
+            crate::Pallet::<T>::record_val_peer_ack(self.network_id, true)?
+        } else {
+            None
+        };
+        let eth_sync_peers_opt = if is_eth_network && governed_ready.is_none() {
             let mut eth_sync_peers: EthPeersSync = crate::PendingEthPeersSync::<T>::get();
             match self.contract {
                 ChangePeersContract::XOR => eth_sync_peers.xor_ready(),
@@ -253,9 +257,8 @@ impl<T: Config> IncomingChangePeersCompat<T> {
         } else {
             None
         };
-        let is_ready = eth_sync_peers_opt
-            .as_ref()
-            .map(|x| x.is_ready())
+        let is_ready = governed_ready
+            .or_else(|| eth_sync_peers_opt.as_ref().map(|x| x.is_ready()))
             .unwrap_or(true);
         if is_ready {
             let account_id = self.peer_account_id.clone();
@@ -275,7 +278,11 @@ impl<T: Config> IncomingChangePeersCompat<T> {
             } else {
                 frame_system::Pallet::<T>::dec_consumers(&account_id);
             }
-            crate::PendingPeer::<T>::take(self.network_id);
+            crate::PendingPeer::<T>::remove(self.network_id);
+            crate::PendingPeerOperation::<T>::remove(self.network_id, false);
+            if is_eth_network {
+                crate::PendingPeerOperation::<T>::remove(self.network_id, true);
+            }
         }
         if let Some(mut eth_sync_peers) = eth_sync_peers_opt {
             if is_ready {
@@ -433,6 +440,22 @@ impl<T: Config> IncomingTransfer<T> {
     where
         R: crate::recovery::IncomingAccountResolver<T::AccountId>,
     {
+        self.finalize_to_message::<R>(self.tx_hash)
+    }
+
+    pub(crate) fn finalize_deposit_log(
+        &self,
+        position: super::DepositPosition,
+    ) -> Result<H256, DispatchError> {
+        let message_id = position.replay_key(self.tx_hash);
+        crate::recovery::ensure_outgoing_active::<T>(self.network_id, message_id)?;
+        self.finalize_to_message::<T::IncomingAccountResolver>(message_id)
+    }
+
+    fn finalize_to_message<R: crate::recovery::IncomingAccountResolver<T::AccountId>>(
+        &self,
+        message_id: H256,
+    ) -> Result<H256, DispatchError> {
         self.validate()?;
         let resolution = crate::recovery::transfer_resolution(self)?;
         let bridge_account_id = crate::Pallet::<T>::bridge_account(self.network_id)
@@ -446,7 +469,7 @@ impl<T: Config> IncomingTransfer<T> {
                 self.unreserve()?;
             }
             crate::recovery::consume_transfer(resolution.clone());
-            return Ok(self.tx_hash);
+            return Ok(message_id);
         }
         // Preserve the original request and its authenticated replay identity.
         // A committed maintenance resolution takes precedence; ordinary native
@@ -487,7 +510,7 @@ impl<T: Config> IncomingTransfer<T> {
         }
         T::MessageStatusNotifier::inbound_request(
             GenericNetworkId::EVMLegacy(self.network_id.unique_saturated_into()),
-            self.tx_hash,
+            message_id,
             GenericAccount::EVM(self.from),
             beneficiary.clone(),
             self.asset_id,
@@ -498,7 +521,7 @@ impl<T: Config> IncomingTransfer<T> {
         if let Some(resolution) = resolution {
             crate::recovery::consume_transfer(resolution);
         }
-        Ok(self.tx_hash)
+        Ok(message_id)
     }
 
     pub fn timepoint(&self) -> Timepoint<T> {
@@ -520,14 +543,24 @@ pub fn encode_outgoing_request_eth_call<T: Config>(
     request: &OutgoingRequest<T>,
     request_hash: H256,
 ) -> Result<Vec<u8>, Error<T>> {
-    let fun_metas = FUNCTIONS.get_or_init(functions);
-    let fun_meta = fun_metas.get(&method_id).ok_or(Error::UnknownMethodId)?;
-    let request_encoded = request.to_eth_abi(request_hash)?;
-    let approvals: BTreeSet<SignatureParams> =
-        crate::RequestApprovals::<T>::get(request.network_id(), &request_hash);
+    // Legacy master withdrawals use separate contract methods and argument order.
+    ensure!(
+        !matches!(request, OutgoingRequest::Transfer(transfer) if transfer.uses_legacy_master_contract_path()),
+        Error::<T>::UnknownMethodId
+    );
+    let request_encoded = request.to_eth_abi_for_settlement(request_hash)?;
+    let function = request_encoded.main_bridge_function();
+    ensure!(
+        function.short_signature() == method_id,
+        Error::<T>::UnknownMethodId
+    );
+    let approvals = crate::RequestApprovals::<T>::get(request.network_id(), &request_hash)
+        .into_iter()
+        .map(SignatureParams::canonical_recovery_id)
+        .collect::<Option<BTreeSet<_>>>()
+        .ok_or(Error::<T>::InvalidSignature)?;
     let input_tokens = request_encoded.input_tokens(Some(approvals.into_iter().collect()));
-    fun_meta
-        .function
+    function
         .encode_input(&input_tokens)
         .map_err(|_| Error::EthAbiEncodingError)
 }
@@ -625,7 +658,16 @@ pub struct IncomingMarkAsDoneRequest<T: Config> {
 impl<T: Config> IncomingMarkAsDoneRequest<T> {
     /// Checks that the marking request status is `ApprovalsReady`.
     pub fn validate(&self) -> Result<(), DispatchError> {
-        crate::recovery::ensure_outgoing_active::<T>(self.network_id, self.outgoing_request_hash)?;
+        crate::Pallet::<T>::ensure_val_receipt_timepoint(
+            self.network_id,
+            self.outgoing_request_hash,
+            &self.timepoint,
+            Some(self.at_height),
+        )?;
+        crate::Pallet::<T>::ensure_val_approval_or_settlement(
+            self.network_id,
+            self.outgoing_request_hash,
+        )?;
         ensure!(
             !crate::Pallet::<T>::is_decommissioned_legacy_ethereum_xor_outgoing_transfer_request(
                 self.network_id,
@@ -637,7 +679,11 @@ impl<T: Config> IncomingMarkAsDoneRequest<T> {
             crate::RequestStatuses::<T>::get(self.network_id, self.outgoing_request_hash)
                 .ok_or(Error::<T>::UnknownRequest)?;
         ensure!(
-            request_status == RequestStatus::ApprovalsReady,
+            crate::Pallet::<T>::settlement_status(
+                self.network_id,
+                self.outgoing_request_hash,
+                &request_status
+            ),
             Error::<T>::RequestIsNotReady
         );
         Ok(())
@@ -659,6 +705,12 @@ impl<T: Config> IncomingMarkAsDoneRequest<T> {
             self.outgoing_request_hash,
             RequestStatus::Done,
         );
+        if crate::ReauthorizedValWithdrawals::<T>::contains_key(self.outgoing_request_hash) {
+            crate::Pallet::<T>::remove_request_from_queue(
+                self.network_id,
+                &self.outgoing_request_hash,
+            );
+        }
         Ok(self.initial_request_hash)
     }
 
@@ -701,6 +753,7 @@ impl<T: Config> IncomingPrepareForMigration<T> {
 
     /// Sets the bridge status to `Migrating`.
     pub fn finalize(&self) -> Result<H256, DispatchError> {
+        self.prepare()?;
         crate::BridgeStatuses::<T>::insert(self.network_id, BridgeStatus::Migrating);
         Ok(self.tx_hash)
     }
@@ -729,15 +782,20 @@ pub struct IncomingMigrate<T: Config> {
 }
 
 impl<T: Config> IncomingMigrate<T> {
-    /// Checks that the current bridge status is `Migrating`, otherwise an error is thrown.
-    pub fn prepare(&self) -> Result<(), DispatchError> {
+    pub(crate) fn ensure_approved_target(&self) -> Result<(), Error<T>> {
         ensure!(
-            crate::BridgeStatuses::<T>::get(&self.network_id).ok_or(Error::<T>::UnknownNetwork)?
+            crate::BridgeStatuses::<T>::get(self.network_id).ok_or(Error::<T>::UnknownNetwork)?
                 == BridgeStatus::Migrating
-                && crate::PendingBridgeSignatureVersions::<T>::get(&self.network_id).is_some(),
+                && crate::PendingMigrationTarget::<T>::get(self.network_id)
+                    .is_some_and(|(_, target)| target == self.new_contract_address)
+                && crate::PendingBridgeSignatureVersions::<T>::contains_key(self.network_id),
             Error::<T>::ContractIsNotInMigrationStage
         );
         Ok(())
+    }
+
+    pub fn prepare(&self) -> Result<(), DispatchError> {
+        self.ensure_approved_target().map_err(Into::into)
     }
 
     pub fn cancel(&self) -> Result<(), DispatchError> {
@@ -746,10 +804,12 @@ impl<T: Config> IncomingMigrate<T> {
 
     /// Updates the bridge's contract address and sets its status to `Initialized`.
     pub fn finalize(&self) -> Result<H256, DispatchError> {
+        self.ensure_approved_target()?;
+        let signature_version = crate::PendingBridgeSignatureVersions::<T>::take(self.network_id)
+            .ok_or(Error::<T>::ContractIsNotInMigrationStage)?;
+        crate::PendingMigrationTarget::<T>::remove(self.network_id);
         crate::BridgeContractAddress::<T>::insert(self.network_id, self.new_contract_address);
         crate::BridgeStatuses::<T>::insert(self.network_id, BridgeStatus::Initialized);
-        let signature_version = crate::PendingBridgeSignatureVersions::<T>::take(&self.network_id)
-            .ok_or(Error::<T>::ContractIsNotInMigrationStage)?;
         crate::BridgeSignatureVersions::<T>::insert(self.network_id, signature_version);
         Ok(self.tx_hash)
     }

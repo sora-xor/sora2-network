@@ -42,6 +42,7 @@ use frame_support::__private::log::warn;
 use frame_support::dispatch::DispatchResult;
 use frame_support::ensure;
 use frame_support::sp_runtime::app_crypto::sp_core;
+use frame_support::traits::Get;
 pub use incoming::*;
 pub use outgoing::*;
 #[cfg(feature = "std")]
@@ -135,6 +136,41 @@ impl<T: Config> OutgoingRequest<T> {
         }
     }
 
+    pub(crate) fn to_eth_abi_for_registration(
+        &self,
+        hash: H256,
+    ) -> Result<OutgoingRequestEncoded, Error<T>> {
+        match self {
+            Self::Transfer(r) => r
+                .to_current_eth_abi(hash)
+                .map(OutgoingRequestEncoded::Transfer),
+            Self::AddPeerCompat(r) => r
+                .encode_compat(hash, true)
+                .map(OutgoingRequestEncoded::AddPeer),
+            Self::RemovePeerCompat(r) => r
+                .encode_compat(hash, true)
+                .map(OutgoingRequestEncoded::RemovePeer),
+            _ => self.to_eth_abi(hash),
+        }
+    }
+
+    pub(crate) fn to_eth_abi_for_settlement(
+        &self,
+        hash: H256,
+    ) -> Result<OutgoingRequestEncoded, Error<T>> {
+        let encoded = self.to_eth_abi(hash)?;
+        if let Some(original) = crate::OutgoingSigningDigests::<T>::get(self.network_id(), hash) {
+            if self.requires_val_master_domain() {
+                crate::Pallet::<T>::ensure_val_master_epoch(hash)?;
+            }
+            ensure!(
+                common::eth::prepare_message(encoded.as_raw()).serialize() == original,
+                Error::<T>::RequestIsNotReady
+            );
+        }
+        Ok(encoded)
+    }
+
     pub fn network_id(&self) -> T::NetworkId {
         match self {
             OutgoingRequest::Transfer(request) => request.network_id,
@@ -170,6 +206,10 @@ impl<T: Config> OutgoingRequest<T> {
             self.network_id(),
             OffchainRequest::outgoing(self.clone()).hash(),
         )?;
+        self.validate_payload()
+    }
+
+    pub(crate) fn validate_payload(&self) -> Result<(), DispatchError> {
         match self {
             OutgoingRequest::Transfer(request) => request.validate(),
             OutgoingRequest::AddAsset(request) => request.validate(),
@@ -192,13 +232,64 @@ impl<T: Config> OutgoingRequest<T> {
             OutgoingRequest::AddPeer(request) => request.prepare(()),
             OutgoingRequest::RemovePeer(request) => request.prepare(()),
             OutgoingRequest::PrepareForMigration(request) => request.prepare(()),
-            OutgoingRequest::Migrate(request) => request.prepare(()),
+            OutgoingRequest::Migrate(request) => request.prepare(tx_hash),
             OutgoingRequest::AddPeerCompat(request) => request.prepare(()),
             OutgoingRequest::RemovePeerCompat(request) => request.prepare(()),
-        }
+        }?;
+        let (compat, address, added) = match self {
+            Self::AddPeer(r) => (false, r.peer_address, true),
+            Self::RemovePeer(r) => (false, r.peer_address, false),
+            Self::AddPeerCompat(r) => (true, r.peer_address, true),
+            Self::RemovePeerCompat(r) => (true, r.peer_address, false),
+            _ => return Ok(()),
+        };
+        crate::PendingPeerOperation::<T>::insert(
+            self.network_id(),
+            compat,
+            (tx_hash, address, added),
+        );
+        Ok(())
     }
 
     pub(crate) fn finalize(&self, tx_hash: H256) -> Result<(), DispatchError> {
+        if self.requires_val_master_domain()
+            && self.peer_change().is_some()
+            && crate::ValPeerApplied::<T>::contains_key(tx_hash)
+        {
+            Pallet::<T>::ensure_val_master_epoch(tx_hash)?;
+            crate::recovery::ensure_outgoing_active::<T>(self.network_id(), tx_hash)?;
+            return Ok(());
+        }
+        if let Self::Transfer(transfer) = self {
+            if transfer.uses_legacy_master_contract_path()
+                && crate::ReauthorizedValWithdrawals::<T>::contains_key(tx_hash)
+            {
+                crate::Pallet::<T>::ensure_val_approval_or_settlement(
+                    transfer.network_id,
+                    tx_hash,
+                )?;
+                crate::Pallet::<T>::ensure_val_master_epoch(tx_hash)?;
+                let encoded = transfer.to_current_eth_abi(tx_hash)?;
+                crate::Pallet::<T>::committed_approval_message(
+                    transfer.network_id,
+                    tx_hash,
+                    &encoded.raw,
+                )?;
+                if !crate::ReauthorizedValWithdrawals::<T>::get(tx_hash)
+                    .is_some_and(|r| r.locally_finalized)
+                {
+                    transfer.finalize(tx_hash)?;
+                    crate::ReauthorizedValWithdrawals::<T>::mutate(tx_hash, |record| {
+                        if let Some(record) = record {
+                            record.locally_finalized = true;
+                        }
+                    });
+                }
+                // ApprovalsReady at reauthorization proves the original native
+                // finalization already completed all custody and notifier work.
+                return Ok(());
+            }
+        }
         crate::recovery::ensure_outgoing_active::<T>(self.network_id(), tx_hash)?;
         match self {
             OutgoingRequest::Transfer(request) => request.finalize(tx_hash),
@@ -207,17 +298,28 @@ impl<T: Config> OutgoingRequest<T> {
             OutgoingRequest::AddPeer(request) => request.finalize(),
             OutgoingRequest::RemovePeer(request) => request.finalize(),
             OutgoingRequest::PrepareForMigration(request) => request.finalize(),
-            OutgoingRequest::Migrate(request) => request.finalize(),
+            OutgoingRequest::Migrate(request) => request.finalize(tx_hash),
             OutgoingRequest::AddPeerCompat(request) => request.finalize(),
             OutgoingRequest::RemovePeerCompat(request) => request.finalize(),
         }
     }
 
     pub fn cancel(&self) -> Result<(), DispatchError> {
-        crate::recovery::ensure_outgoing_active::<T>(
-            self.network_id(),
-            OffchainRequest::outgoing(self.clone()).hash(),
-        )?;
+        let hash = OffchainRequest::outgoing(self.clone()).hash();
+        let network = self.network_id();
+        crate::recovery::ensure_outgoing_active::<T>(network, hash)?;
+        let compat = match self {
+            Self::AddPeer(_) | Self::RemovePeer(_) => Some(false),
+            Self::AddPeerCompat(_) | Self::RemovePeerCompat(_) => Some(true),
+            _ => None,
+        };
+        if let Some(compat) = compat {
+            ensure!(
+                crate::PendingPeerOperation::<T>::get(network, compat)
+                    .is_some_and(|(operation, _, _)| operation == hash),
+                Error::<T>::WrongPendingPeer
+            );
+        }
         match self {
             OutgoingRequest::Transfer(request) => request.cancel(),
             OutgoingRequest::AddAsset(request) => request.cancel(),
@@ -225,10 +327,20 @@ impl<T: Config> OutgoingRequest<T> {
             OutgoingRequest::AddPeer(request) => request.cancel(),
             OutgoingRequest::RemovePeer(request) => request.cancel(),
             OutgoingRequest::PrepareForMigration(request) => request.cancel(),
-            OutgoingRequest::Migrate(request) => request.cancel(),
+            OutgoingRequest::Migrate(request) => request.cancel(hash),
             OutgoingRequest::AddPeerCompat(request) => request.cancel(),
             OutgoingRequest::RemovePeerCompat(request) => request.cancel(),
+        }?;
+        if let Some(compat) = compat {
+            if crate::ValMasterRequestEpoch::<T>::contains_key(hash) {
+                crate::ValMasterPeerAck::<T>::remove(hash);
+            }
+            crate::PendingPeerOperation::<T>::remove(network, compat);
+            if !compat && network == T::GetEthNetworkId::get() {
+                crate::PendingEthPeersSync::<T>::kill();
+            }
         }
+        Ok(())
     }
 
     pub fn is_allowed_during_migration(&self) -> bool {
@@ -243,17 +355,94 @@ impl<T: Config> OutgoingRequest<T> {
         }
     }
 
-    /// Returns `true` when signatures for this request use legacy-insecure domain separation.
-    ///
-    /// Weak domains are rejected unconditionally in runtime logic.
-    pub fn uses_weak_signature_domain(&self) -> bool {
-        if matches!(
-            self,
-            OutgoingRequest::AddPeerCompat(_) | OutgoingRequest::RemovePeerCompat(_)
-        ) {
-            return true;
+    pub(crate) fn peer_change(&self) -> Option<(&T::AccountId, EthAddress, bool, bool)> {
+        match self {
+            Self::AddPeer(r) => Some((&r.peer_account_id, r.peer_address, true, false)),
+            Self::RemovePeer(r) => Some((&r.peer_account_id, r.peer_address, false, false)),
+            Self::AddPeerCompat(r) => Some((&r.peer_account_id, r.peer_address, true, true)),
+            Self::RemovePeerCompat(r) => Some((&r.peer_account_id, r.peer_address, false, true)),
+            _ => None,
         }
-        BridgeSignatureVersions::<T>::get(self.network_id()) == BridgeSignatureVersion::V1
+    }
+
+    pub(crate) fn ensure_val_master_actors(&self) -> Result<(), Error<T>> {
+        use common::recovery::{
+            attacker_registry_account_key, attacker_registry_evm_key, ATTACKER_ACCOUNT,
+            ATTACKER_EVM,
+        };
+        let guard = |account: &T::AccountId| -> Result<(), Error<T>> {
+            let native: [u8; 32] = account
+                .encode()
+                .try_into()
+                .map_err(|_| Error::<T>::InvalidFunctionInput)?;
+            ensure!(
+                native != ATTACKER_ACCOUNT
+                    && !sp_io::storage::exists(&attacker_registry_account_key(&native)),
+                Error::<T>::RecoveryHalted
+            );
+            Ok(())
+        };
+        let address_guard = |address: EthAddress| -> Result<(), Error<T>> {
+            ensure!(
+                address.0 != ATTACKER_EVM
+                    && !sp_io::storage::exists(&attacker_registry_evm_key(&address.0)),
+                Error::<T>::RecoveryHalted
+            );
+            Ok(())
+        };
+        if let Self::Transfer(t) = self {
+            guard(&t.from)?;
+            return address_guard(t.to);
+        }
+        if let Some((who, address, _, _)) = self.peer_change() {
+            guard(self.author())?;
+            guard(who)?;
+            return address_guard(address);
+        }
+        Err(Error::<T>::InvalidFunctionInput)
+    }
+
+    pub(crate) fn signs_val_master(&self) -> bool {
+        self.network_id() == T::GetEthNetworkId::get()
+            && match self {
+                Self::Transfer(r) => r.uses_legacy_master_contract_path(),
+                Self::AddPeerCompat(_) | Self::RemovePeerCompat(_) => true,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn requires_val_master_domain(&self) -> bool {
+        self.network_id() == T::GetEthNetworkId::get()
+            && match self {
+                Self::Transfer(r) => r.uses_legacy_master_contract_path(),
+                Self::AddPeer(_)
+                | Self::RemovePeer(_)
+                | Self::AddPeerCompat(_)
+                | Self::RemovePeerCompat(_) => true,
+                _ => false,
+            }
+    }
+
+    /// Whether this request can produce a new, operation-specific sidechain approval.
+    /// Keep the historical encoders available for settlement of existing approvals.
+    pub(crate) fn ensure_signing_domain(&self) -> Result<(), Error<T>> {
+        let network = self.network_id();
+        let permitted = match self {
+            _ if self.requires_val_master_domain() => {
+                crate::Pallet::<T>::active_val_master_domain()?;
+                BridgeSignatureVersions::<T>::get(network) == BridgeSignatureVersion::V3
+            }
+            Self::AddPeerCompat(_) | Self::RemovePeerCompat(_) => false,
+            Self::Migrate(migration)
+                if migration.new_signature_version != BridgeSignatureVersion::V3 =>
+            {
+                false
+            }
+            // V1 and V2 share packed signing domains across contract methods.
+            _ => BridgeSignatureVersions::<T>::get(network) == BridgeSignatureVersion::V3,
+        };
+        ensure!(permitted, Error::<T>::WeakLegacySigningDisabled);
+        Ok(())
     }
 }
 
@@ -273,6 +462,8 @@ pub enum IncomingTransactionRequestKind {
     RemovePeerCompat,
     /// A special case of transferring XOR asset with post-taking fees.
     TransferXOR,
+    /// Public hint for a secondary deposit at this receipt-local log ordinal.
+    TransferAt(u32),
 }
 
 /// Types of meta-requests that can be made.
@@ -308,10 +499,44 @@ impl From<IncomingMetaRequestKind> for IncomingRequestKind {
 }
 
 impl IncomingTransactionRequestKind {
+    pub(crate) fn peer_change_direction(self) -> Option<bool> {
+        match self {
+            Self::AddPeer | Self::AddPeerCompat => Some(true),
+            Self::RemovePeer | Self::RemovePeerCompat => Some(false),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if the request should be used with XOR and VAL contracts.
     pub fn is_compat(&self) -> bool {
         *self == Self::AddPeerCompat || *self == Self::RemovePeerCompat
     }
+}
+
+/// Offsets into the complete ordered Ethereum transaction receipt, including non-deposit logs.
+#[derive(
+    Clone, Copy, Encode, Decode, DecodeWithMemTracking, PartialEq, Eq, Debug, scale_info::TypeInfo,
+)]
+#[cfg_attr(feature = "std", derive(Serialize, Deserialize))]
+pub struct DepositPosition {
+    pub first: u32,
+    pub index: u32,
+}
+
+impl DepositPosition {
+    pub fn replay_key(self, transaction: H256) -> H256 {
+        if self.first == self.index {
+            transaction
+        } else {
+            deposit_log_key(transaction, self.index)
+        }
+    }
+}
+
+pub fn deposit_log_key(transaction: H256, index: u32) -> H256 {
+    (b"hashi-deposit-log-v1", transaction, index)
+        .using_encoded(blake2_256)
+        .into()
 }
 
 /// Incoming (Sidechain->Thischain) request.
@@ -330,11 +555,20 @@ pub enum IncomingRequest<T: Config> {
     PrepareForMigration(IncomingPrepareForMigration<T>),
     Migrate(IncomingMigrate<T>),
     ChangePeersCompat(IncomingChangePeersCompat<T>),
+    #[codec(index = 8)]
+    DepositLog(IncomingTransfer<T>, DepositPosition),
 }
 
 impl<T: Config> codec::DecodeWithMemTracking for IncomingRequest<T> {}
 
 impl<T: Config> IncomingRequest<T> {
+    pub(crate) fn as_transfer(&self) -> Option<&IncomingTransfer<T>> {
+        match self {
+            Self::Transfer(transfer) | Self::DepositLog(transfer, _) => Some(transfer),
+            _ => None,
+        }
+    }
+
     pub fn try_from_contract_event(
         event: ContractEvent<EthAddress, <T as frame_system::pallet::Config>::AccountId, U256>,
         incoming_request: LoadIncomingTransactionRequest<T>,
@@ -433,7 +667,9 @@ impl<T: Config> IncomingRequest<T> {
 
     pub fn hash(&self) -> H256 {
         match self {
-            IncomingRequest::Transfer(request) => request.tx_hash,
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.tx_hash
+            }
             IncomingRequest::AddToken(request) => request.tx_hash,
             IncomingRequest::ChangePeers(request) => request.tx_hash,
             IncomingRequest::CancelOutgoingRequest(request) => request.initial_request_hash,
@@ -446,7 +682,9 @@ impl<T: Config> IncomingRequest<T> {
 
     pub fn network_id(&self) -> T::NetworkId {
         match self {
-            IncomingRequest::Transfer(request) => request.network_id,
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.network_id
+            }
             IncomingRequest::AddToken(request) => request.network_id,
             IncomingRequest::ChangePeers(request) => request.network_id,
             IncomingRequest::CancelOutgoingRequest(request) => request.network_id,
@@ -460,7 +698,9 @@ impl<T: Config> IncomingRequest<T> {
     /// A sidechain height at which the sidechain transaction was added.
     pub(crate) fn at_height(&self) -> u64 {
         match self {
-            IncomingRequest::Transfer(request) => request.at_height,
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.at_height
+            }
             IncomingRequest::AddToken(request) => request.at_height,
             IncomingRequest::ChangePeers(request) => request.at_height,
             IncomingRequest::CancelOutgoingRequest(request) => request.at_height,
@@ -473,7 +713,9 @@ impl<T: Config> IncomingRequest<T> {
 
     pub fn validate(&self) -> Result<(), DispatchError> {
         match self {
-            IncomingRequest::Transfer(request) => request.validate(),
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.validate()
+            }
             IncomingRequest::AddToken(request) => request.validate(),
             IncomingRequest::ChangePeers(_request) => Ok(()),
             IncomingRequest::CancelOutgoingRequest(request) => request.validate(),
@@ -486,7 +728,9 @@ impl<T: Config> IncomingRequest<T> {
 
     pub fn prepare(&self) -> Result<(), DispatchError> {
         match self {
-            IncomingRequest::Transfer(request) => request.prepare(),
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.prepare()
+            }
             IncomingRequest::AddToken(_request) => Ok(()),
             IncomingRequest::ChangePeers(_request) => Ok(()),
             IncomingRequest::CancelOutgoingRequest(request) => request.prepare(),
@@ -499,7 +743,9 @@ impl<T: Config> IncomingRequest<T> {
 
     pub fn cancel(&self) -> Result<(), DispatchError> {
         match self {
-            IncomingRequest::Transfer(request) => request.cancel(),
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.cancel()
+            }
             IncomingRequest::AddToken(_request) => Ok(()),
             IncomingRequest::ChangePeers(_request) => Ok(()),
             IncomingRequest::CancelOutgoingRequest(request) => request.cancel(),
@@ -513,6 +759,9 @@ impl<T: Config> IncomingRequest<T> {
     pub fn finalize(&self) -> Result<H256, DispatchError> {
         match self {
             IncomingRequest::Transfer(request) => request.finalize(),
+            IncomingRequest::DepositLog(request, position) => {
+                request.finalize_deposit_log(*position)
+            }
             IncomingRequest::AddToken(request) => request.finalize(),
             IncomingRequest::ChangePeers(request) => request.finalize(),
             IncomingRequest::CancelOutgoingRequest(request) => request.finalize(),
@@ -527,7 +776,9 @@ impl<T: Config> IncomingRequest<T> {
     /// pallet.
     pub fn timepoint(&self) -> Timepoint<T> {
         match self {
-            IncomingRequest::Transfer(request) => request.timepoint(),
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.timepoint()
+            }
             IncomingRequest::AddToken(request) => request.timepoint(),
             IncomingRequest::ChangePeers(request) => request.timepoint(),
             IncomingRequest::CancelOutgoingRequest(request) => request.timepoint(),
@@ -540,7 +791,9 @@ impl<T: Config> IncomingRequest<T> {
 
     pub fn author(&self) -> &<T as frame_system::pallet::Config>::AccountId {
         match self {
-            IncomingRequest::Transfer(request) => request.author(),
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _) => {
+                request.author()
+            }
             IncomingRequest::AddToken(request) => request.author(),
             IncomingRequest::ChangePeers(request) => request.author(),
             IncomingRequest::CancelOutgoingRequest(request) => request.author(),
@@ -551,54 +804,174 @@ impl<T: Config> IncomingRequest<T> {
         }
     }
 
+    pub(crate) fn peer_change_kind(&self) -> Option<IncomingTransactionRequestKind> {
+        use IncomingTransactionRequestKind as Kind;
+        match self {
+            Self::ChangePeers(peer) if peer.removed => Some(Kind::RemovePeer),
+            Self::ChangePeers(_) => Some(Kind::AddPeer),
+            Self::ChangePeersCompat(peer) if peer.added => Some(Kind::AddPeerCompat),
+            Self::ChangePeersCompat(_) => Some(Kind::RemovePeerCompat),
+            _ => None,
+        }
+    }
+
+    /// Each governed leg has a scoped replay identity unless it was registered
+    /// under the original raw transaction key.
+    pub fn replay_key(&self) -> H256 {
+        if let Self::DepositLog(transfer, pos) = self {
+            return pos.replay_key(transfer.tx_hash);
+        }
+        self.peer_change_kind()
+            .and_then(|kind| {
+                Pallet::<T>::peer_change_load_with_key(self.network_id(), self.hash(), kind)
+            })
+            .map_or_else(|| self.hash(), |(key, _, _)| key)
+    }
+
+    /// Administrative acknowledgements can settle only an active native operation.
+    /// A later peer rotation cannot consume an old public load.
+    pub(crate) fn ensure_control_binding(&self) -> Result<(), Error<T>> {
+        let (kind, address, account) = match self {
+            Self::Migrate(request) => return request.ensure_approved_target(),
+            Self::ChangePeers(peer) => (
+                if peer.removed {
+                    IncomingTransactionRequestKind::RemovePeer
+                } else {
+                    IncomingTransactionRequestKind::AddPeer
+                },
+                peer.peer_address,
+                peer.peer_account_id.as_ref(),
+            ),
+            Self::ChangePeersCompat(peer) => {
+                ensure!(
+                    peer.contract == ChangePeersContract::VAL,
+                    Error::<T>::DeprecatedLegacyXor
+                );
+                (
+                    if peer.added {
+                        IncomingTransactionRequestKind::AddPeerCompat
+                    } else {
+                        IncomingTransactionRequestKind::RemovePeerCompat
+                    },
+                    peer.peer_address,
+                    Some(&peer.peer_account_id),
+                )
+            }
+            _ => return Ok(()),
+        };
+        let net = self.network_id();
+        let hash = self.hash();
+        let Some((key, load, bound)) = Pallet::<T>::peer_change_load_with_key(net, hash, kind)
+        else {
+            return Err(Error::<T>::NoPendingPeer);
+        };
+        let (active, expected_address, added) =
+            crate::PendingPeerOperation::<T>::get(net, kind.is_compat())
+                .ok_or(Error::<T>::NoPendingPeer)?;
+        let pending = crate::PendingPeer::<T>::get(net).ok_or(Error::<T>::NoPendingPeer)?;
+        ensure!(
+            load.hash == hash
+                && load.network_id == net
+                && load.kind == kind
+                && &load.author == self.author()
+                && load.timepoint == self.timepoint()
+                && active == bound
+                && expected_address == address
+                && Some(added) == kind.peer_change_direction()
+                && account == Some(&pending),
+            Error::<T>::WrongPendingPeer
+        );
+        if net == T::GetEthNetworkId::get()
+            && crate::ValMasterRequestEpoch::<T>::contains_key(active)
+        {
+            let epoch = crate::ValMasterRequestEpoch::<T>::get(active)
+                .ok_or(Error::<T>::WeakLegacySigningDisabled)?;
+            Pallet::<T>::val_master_domain_for_epoch(epoch)?;
+            crate::recovery::ensure_peer_receipt_active::<T>(net, hash, key)?;
+            let Some(OffchainRequest::Outgoing(outgoing, stored)) =
+                crate::Requests::<T>::get(net, active)
+            else {
+                return Err(Error::<T>::UnknownRequest);
+            };
+            ensure!(
+                stored == active
+                    && outgoing.network_id() == net
+                    && outgoing.peer_change() == Some((&pending, address, added, kind.is_compat())),
+                Error::<T>::WrongPendingPeer
+            );
+            crate::recovery::ensure_outgoing_active::<T>(net, active)?;
+            outgoing.ensure_val_master_actors()?;
+        }
+        ensure!(
+            matches!(
+                RequestStatuses::<T>::get(net, active),
+                Some(RequestStatus::ApprovalsReady | RequestStatus::Done)
+            ) || (net == T::GetEthNetworkId::get()
+                && crate::ValPeerApplied::<T>::contains_key(active)),
+            Error::<T>::RequestIsNotReady
+        );
+        Ok(())
+    }
+
     /// Check that the incoming requests still exists on Sidechain.
     pub fn check_existence(&self) -> Result<bool, Error<T>> {
         let network_id = self.network_id();
-        match self {
-            IncomingRequest::Transfer(request)
-                if sp_io::storage::exists(common::recovery::POLICY_STORAGE_KEY) =>
-            {
-                let receipt = Pallet::<T>::load_transfer_receipt(request.tx_hash, network_id)
-                    .map_err(|error| {
-                        // A missing receipt can reject an unauthenticated public
-                        // hint, but cannot authorize aborting a prepared monetary
-                        // request. Preserve transport retries and hold all other
-                        // unavailable receipt evidence for reconciliation.
-                        if error.should_retry() {
-                            error
-                        } else {
-                            Error::<T>::JsonDeserializationError
-                        }
-                    })?;
-                let load = LoadIncomingTransactionRequest::new(
-                    request.author.clone(),
-                    request.tx_hash,
-                    request.timepoint,
-                    IncomingTransactionRequestKind::Transfer,
-                    network_id,
-                );
-                let canonical = Pallet::<T>::parse_attributed_transfer(receipt, load, None)
-                    .map_err(|_| Error::<T>::JsonDeserializationError)?;
-                // Compare all economic fields and the signer before approving
-                // finalization. Never rewrite a retained zero-sender request/hash.
-                ensure!(
-                    canonical.encode() == self.encode(),
-                    Error::<T>::JsonDeserializationError
-                );
-                Ok(true)
+        let kind = match self {
+            IncomingRequest::DepositLog(transfer, position) => {
+                return Pallet::<T>::reobserve_deposit_log(transfer, *position);
             }
+            IncomingRequest::Transfer(_) => IncomingTransactionRequestKind::Transfer,
+            IncomingRequest::ChangePeers(peer) if peer.removed => {
+                IncomingTransactionRequestKind::RemovePeer
+            }
+            IncomingRequest::ChangePeers(_) => IncomingTransactionRequestKind::AddPeer,
+            IncomingRequest::ChangePeersCompat(peer) if peer.added => {
+                IncomingTransactionRequestKind::AddPeerCompat
+            }
+            IncomingRequest::ChangePeersCompat(_) => {
+                IncomingTransactionRequestKind::RemovePeerCompat
+            }
+            IncomingRequest::PrepareForMigration(_) => {
+                IncomingTransactionRequestKind::PrepareForMigration
+            }
+            IncomingRequest::Migrate(_) => IncomingTransactionRequestKind::Migrate,
+            // The active Hashi ABI has no incoming token-registration event. Keep
+            // any retained request pending for reconciliation.
+            IncomingRequest::AddToken(_) => return Err(Error::<T>::JsonDeserializationError),
             IncomingRequest::CancelOutgoingRequest(_) => {
-                Err(Error::<T>::PublicApprovalsRequireSettlement)
+                return Err(Error::<T>::PublicApprovalsRequireSettlement)
             }
             IncomingRequest::MarkAsDone(request) => {
-                Pallet::<T>::load_is_used(request.outgoing_request_hash, request.network_id)
+                return Pallet::<T>::mark_as_done_exists(request);
             }
-            _ => {
-                let hash = self.hash();
-                let tx = Pallet::<T>::load_tx_receipt(hash, network_id)?;
-                Ok(tx.is_approved())
-            }
+        };
+        let hash = self.hash();
+        let load = LoadIncomingTransactionRequest::new(
+            self.author().clone(),
+            hash,
+            self.timepoint(),
+            kind,
+            network_id,
+        );
+        if kind.peer_change_direction().is_some() {
+            crate::recovery::ensure_incoming_active::<T>(self)?;
         }
+        // Once resources are prepared, missing or changed evidence must neither
+        // authorize finalization nor trigger automatic cancellation.
+        let canonical = Pallet::<T>::load_incoming_receipt(&load)
+            .and_then(|receipt| Pallet::<T>::parse_incoming_request(receipt, load))
+            .map_err(|error| {
+                if error.should_retry() {
+                    error
+                } else {
+                    Error::<T>::JsonDeserializationError
+                }
+            })?;
+        ensure!(
+            canonical.encode() == self.encode(),
+            Error::<T>::JsonDeserializationError
+        );
+        Ok(true)
     }
 }
 
@@ -606,23 +979,58 @@ impl<T: Config> IncomingRequest<T> {
 #[cfg_attr(feature = "std", derive(Serialize, Deserialize))]
 #[scale_info(skip_type_params(T))]
 pub enum LoadIncomingRequest<T: Config> {
+    #[codec(index = 0)]
     Transaction(LoadIncomingTransactionRequest<T>),
+    #[codec(index = 1)]
     Meta(LoadIncomingMetaRequest<T>, H256),
+    /// The outgoing operation authorized when this public hint was queued.
+    #[codec(index = 2)]
+    PeerChange(LoadIncomingTransactionRequest<T>, H256),
+    /// A wallet may execute both governed legs in one Ethereum transaction.
+    #[codec(index = 3)]
+    GovernedPeerChange(LoadIncomingTransactionRequest<T>, H256),
+    #[codec(index = 4)]
+    DepositLog(LoadIncomingTransactionRequest<T>, DepositPosition),
+    /// Peers matched this completed legacy transfer uniquely to the first eligible receipt log.
+    #[codec(index = 5)]
+    LegacyDepositLog(LoadIncomingTransactionRequest<T>, DepositPosition, H256),
 }
 
 impl<T: Config> codec::DecodeWithMemTracking for LoadIncomingRequest<T> {}
 
 impl<T: Config> LoadIncomingRequest<T> {
+    pub(crate) fn peer_receipt_key(hash: H256, kind: IncomingTransactionRequestKind) -> H256 {
+        (b"hashi-peer-receipt-v1", hash, kind)
+            .using_encoded(sp_io::hashing::blake2_256)
+            .into()
+    }
+
     pub fn hash(&self) -> H256 {
         match self {
-            Self::Transaction(request) => request.hash,
+            Self::GovernedPeerChange(request, _) => {
+                Self::peer_receipt_key(request.hash, request.kind)
+            }
+            Self::DepositLog(load, pos) | Self::LegacyDepositLog(load, pos, _) => {
+                pos.replay_key(load.hash)
+            }
+            Self::Transaction(load) => match load.kind {
+                IncomingTransactionRequestKind::TransferAt(index) => {
+                    deposit_log_key(load.hash, index)
+                }
+                _ => load.hash,
+            },
+            Self::PeerChange(request, _) => request.hash,
             Self::Meta(_, hash) => *hash,
         }
     }
 
     pub fn set_hash(&mut self, new_hash: H256) {
         match self {
-            Self::Transaction(_request) => {
+            Self::Transaction(_)
+            | Self::PeerChange(_, _)
+            | Self::GovernedPeerChange(_, _)
+            | Self::DepositLog(..)
+            | Self::LegacyDepositLog(..) => {
                 warn!("Attempt to set hash for a 'load transaction' request.");
             } // should not be the case
             Self::Meta(_, hash) => *hash = new_hash,
@@ -631,21 +1039,33 @@ impl<T: Config> LoadIncomingRequest<T> {
 
     pub fn network_id(&self) -> T::NetworkId {
         match self {
-            Self::Transaction(request) => request.network_id,
+            Self::Transaction(request)
+            | Self::PeerChange(request, _)
+            | Self::DepositLog(request, _)
+            | Self::LegacyDepositLog(request, _, _)
+            | Self::GovernedPeerChange(request, _) => request.network_id,
             Self::Meta(request, _) => request.network_id,
         }
     }
 
     pub fn timepoint(&self) -> Timepoint<T> {
         match self {
-            Self::Transaction(request) => request.timepoint,
+            Self::Transaction(request)
+            | Self::PeerChange(request, _)
+            | Self::DepositLog(request, _)
+            | Self::LegacyDepositLog(request, _, _)
+            | Self::GovernedPeerChange(request, _) => request.timepoint,
             Self::Meta(request, _) => request.timepoint,
         }
     }
 
     pub fn author(&self) -> &<T as frame_system::pallet::Config>::AccountId {
         match self {
-            Self::Transaction(request) => &request.author,
+            Self::Transaction(request)
+            | Self::PeerChange(request, _)
+            | Self::DepositLog(request, _)
+            | Self::LegacyDepositLog(request, _, _)
+            | Self::GovernedPeerChange(request, _) => &request.author,
             Self::Meta(request, _) => &request.author,
         }
     }
@@ -653,6 +1073,52 @@ impl<T: Config> LoadIncomingRequest<T> {
     /// Checks that the request can be initiated.
     pub fn validate(&self) -> Result<(), DispatchError> {
         match self {
+            Self::DepositLog(load, position) => {
+                Pallet::<T>::validate_deposit_load(load, *position, None)
+            }
+            Self::LegacyDepositLog(load, position, legacy) => {
+                Pallet::<T>::validate_deposit_load(load, *position, Some(*legacy))
+            }
+            Self::PeerChange(load, bound) | Self::GovernedPeerChange(load, bound) => {
+                let governed = load.network_id == T::GetEthNetworkId::get()
+                    && crate::ValMasterRequestEpoch::<T>::contains_key(bound);
+                let scoped = matches!(self, Self::GovernedPeerChange(..));
+                if scoped {
+                    ensure!(governed, Error::<T>::WrongPendingPeer);
+                    ensure!(
+                        !Pallet::<T>::consumed_raw_peer_leg(load.network_id, load.hash, load.kind),
+                        Error::<T>::RequestIsAlreadyRegistered
+                    );
+                } else if governed {
+                    // Only a retained pre-upgrade binding may use the raw key.
+                    ensure!(
+                        Pallet::<T>::peer_change_load_with_key(
+                            load.network_id,
+                            load.hash,
+                            load.kind
+                        ) == Some((load.hash, load.clone(), *bound)),
+                        Error::<T>::WrongPendingPeer
+                    );
+                }
+                if governed {
+                    crate::recovery::ensure_peer_receipt_active::<T>(
+                        load.network_id,
+                        load.hash,
+                        self.hash(),
+                    )?;
+                    crate::recovery::ensure_outgoing_active::<T>(load.network_id, *bound)?;
+                }
+                let (active, _, added) =
+                    crate::PendingPeerOperation::<T>::get(load.network_id, load.kind.is_compat())
+                        .ok_or(Error::<T>::NoPendingPeer)?;
+                ensure!(
+                    active == *bound
+                        && load.kind.peer_change_direction() == Some(added)
+                        && crate::PendingPeer::<T>::contains_key(load.network_id),
+                    Error::<T>::WrongPendingPeer
+                );
+                Ok(())
+            }
             Self::Transaction(request) => {
                 ensure!(
                     request.kind != IncomingTransactionRequestKind::TransferXOR
@@ -664,7 +1130,13 @@ impl<T: Config> LoadIncomingRequest<T> {
             Self::Meta(request, _) => {
                 match request.kind {
                     IncomingMetaRequestKind::MarkAsDone => {
-                        crate::recovery::ensure_outgoing_active::<T>(
+                        Pallet::<T>::ensure_val_receipt_timepoint(
+                            request.network_id,
+                            request.hash,
+                            &request.timepoint,
+                            None,
+                        )?;
+                        Pallet::<T>::ensure_val_approval_or_settlement(
                             request.network_id,
                             request.hash,
                         )?;
@@ -679,7 +1151,11 @@ impl<T: Config> LoadIncomingRequest<T> {
                             RequestStatuses::<T>::get(request.network_id, request.hash)
                                 .ok_or(Error::<T>::UnknownRequest)?;
                         ensure!(
-                            request_status == RequestStatus::ApprovalsReady,
+                            Pallet::<T>::settlement_status(
+                                request.network_id,
+                                request.hash,
+                                &request_status
+                            ),
                             Error::<T>::RequestIsNotReady
                         );
                     }
@@ -981,6 +1457,40 @@ impl OutgoingRequestEncoded {
             OutgoingRequestEncoded::PrepareForMigration(request) => &request.raw,
             OutgoingRequestEncoded::Migrate(request) => &request.raw,
         }
+    }
+
+    /// Returns the main bridge contract method for this encoded request.
+    pub fn main_bridge_function(&self) -> ethabi::Function {
+        use crate::contract::eth_bridge_contract::functions;
+        let mut function = match self {
+            Self::Transfer(request) => match &request.currency_id {
+                CurrencyIdEncoded::AssetId(_) => {
+                    functions::receive_by_sidechain_asset_id::function()
+                }
+                CurrencyIdEncoded::TokenAddress(_) => {
+                    functions::receive_by_ethereum_asset_address::function()
+                }
+            },
+            Self::AddAsset(_) => functions::add_new_sidechain_token::function(),
+            Self::AddToken(_) => functions::add_eth_native_token::function(),
+            Self::AddPeer(_) => functions::add_peer_by_peer::function(),
+            Self::RemovePeer(_) => functions::remove_peer_by_peer::function(),
+            Self::PrepareForMigration(_) => functions::prepare_for_migration::function(),
+            Self::Migrate(_) => functions::shut_down_and_migrate::function(),
+        };
+        if matches!(self, Self::PrepareForMigration(_) | Self::Migrate(_))
+            && outgoing::migration_has_contract_argument(self.as_raw())
+        {
+            function.inputs.insert(
+                0,
+                ethabi::Param {
+                    name: "thisContractAddress".into(),
+                    kind: ethabi::ParamType::Address,
+                    internal_type: Some("address".into()),
+                },
+            );
+        }
+        function
     }
 
     /// Returns Ethereum tokens needed for the corresponding contract function.

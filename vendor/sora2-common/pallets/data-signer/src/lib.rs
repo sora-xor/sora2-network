@@ -67,11 +67,44 @@ impl<T: Config> From<DataSignerCall> for Call<T> {
     }
 }
 
+/// Additional quarantine checks for source-attested approvals.
+pub trait ApprovalGuard {
+    /// Governance evidence for an approval round that no runtime hook could register.
+    type Source: frame_support::Parameter;
+    fn allowed(network: bridge_types::GenericNetworkId, digest: bridge_types::H256) -> bool;
+    fn signature_allowed(_: bridge_types::GenericNetworkId, _: &sp_core::ecdsa::Signature) -> bool {
+        true
+    }
+    fn weight(network: bridge_types::GenericNetworkId) -> frame_support::weights::Weight;
+    /// Verify `source` and record its signing digest. Returns the digest and
+    /// whether its approval window opened; a held round is recorded closed.
+    fn register_source(
+        _: bridge_types::GenericNetworkId,
+        _: Self::Source,
+    ) -> Result<(bridge_types::H256, bool), sp_runtime::DispatchError> {
+        Err(sp_runtime::DispatchError::Other(
+            "source registration unsupported",
+        ))
+    }
+    fn source_weight(_: bridge_types::GenericNetworkId) -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
+impl ApprovalGuard for () {
+    type Source = ();
+    fn allowed(_: bridge_types::GenericNetworkId, _: bridge_types::H256) -> bool {
+        true
+    }
+    fn weight(_: bridge_types::GenericNetworkId) -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
+
 #[frame_support::pallet]
 pub mod pallet {
     #![allow(missing_docs)]
 
-    use super::WeightInfo;
+    use super::{ApprovalGuard, WeightInfo};
     use bridge_types::substrate::MultisigVerifierCall;
     use bridge_types::substrate::SubstrateBridgeMessageEncode;
     use bridge_types::traits::OutboundChannel;
@@ -100,6 +133,7 @@ pub mod pallet {
     /// The module's configuration trait.
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
+        type ApprovalGuard: ApprovalGuard;
         type OutboundChannel: OutboundChannel<SubNetworkId, Self::AccountId, ()>;
 
         type CallOrigin: EnsureOrigin<
@@ -161,6 +195,11 @@ pub mod pallet {
             network_id: GenericNetworkId,
             peer_count: u32,
         },
+        SourceRegistered {
+            network_id: GenericNetworkId,
+            data: H256,
+            opened: bool,
+        },
     }
 
     #[pallet::error]
@@ -185,6 +224,22 @@ pub mod pallet {
         PeerRegisteredInOtherNetwork,
         /// Bridge execution remains quarantined by the recovery release.
         RecoveryHalted,
+        /// The batch, its digest or its originals do not verify.
+        SourceRejected,
+        /// The chain is not the reviewed deployment this guard was built for.
+        SourceChainNotReviewed,
+        /// The nonce is compiled into the runtime or has not been issued.
+        SourceNotIssued,
+        /// The newest batch differs from the channel record, or its block has not passed.
+        SourceNotLatest,
+        /// The nonce or digest is already registered.
+        SourceAlreadyRegistered,
+        /// The digest has a closed window, a pending bit or stored votes.
+        SourceWindowInUse,
+        /// A supplied original disagrees with the recorded delivery witness.
+        SourceWitnessMismatch,
+        /// An acknowledgement disagrees with the recorded incoming transfer.
+        SourceTransferMismatch,
     }
 
     /// Peers
@@ -208,6 +263,12 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn pending_approval)]
     pub(super) type PendingApprovals<T: Config> =
+        StorageDoubleMap<_, Identity, GenericNetworkId, Identity, H256, bool, ValueQuery>;
+
+    /// A manual closure takes precedence over a subsequently observed source digest.
+    #[pallet::storage]
+    #[pallet::getter(fn source_window_closed)]
+    pub(super) type ClosedSourceWindows<T: Config> =
         StorageDoubleMap<_, Identity, GenericNetworkId, Identity, H256, bool, ValueQuery>;
 
     /// Approvals
@@ -255,13 +316,17 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight((<T as Config>::WeightInfo::approve()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)))]
+        #[pallet::weight((<T as Config>::WeightInfo::approve()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)).saturating_add(T::ApprovalGuard::weight(*network_id)))]
         pub fn approve(
             origin: OriginFor<T>,
             network_id: GenericNetworkId,
             data: H256,
             signature: ecdsa::Signature,
         ) -> DispatchResultWithPostInfo {
+            ensure!(
+                T::ApprovalGuard::allowed(network_id, data),
+                Error::<T>::RecoveryHalted
+            );
             ensure!(
                 !bridge_types::recovery::commitment_quarantined(network_id, data),
                 Error::<T>::RecoveryHalted
@@ -275,6 +340,10 @@ pub mod pallet {
             ensure!(
                 PendingApprovals::<T>::get(network_id, data),
                 Error::<T>::ApprovalNotPending
+            );
+            ensure!(
+                T::ApprovalGuard::signature_allowed(network_id, &signature),
+                Error::<T>::FailedToVerifySignature
             );
             let public = sp_io::crypto::secp256k1_ecdsa_recover_compressed(&signature.0, &data.0)
                 .map_err(|_| Error::<T>::FailedToVerifySignature)?;
@@ -468,12 +537,16 @@ pub mod pallet {
         }
 
         #[pallet::call_index(7)]
-        #[pallet::weight((<T as Config>::WeightInfo::register_pending_approval()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)))]
+        #[pallet::weight((<T as Config>::WeightInfo::register_pending_approval()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)).saturating_add(T::ApprovalGuard::weight(*network_id)))]
         pub fn register_pending_approval(
             origin: OriginFor<T>,
             network_id: GenericNetworkId,
             data: H256,
         ) -> DispatchResultWithPostInfo {
+            ensure!(
+                T::ApprovalGuard::allowed(network_id, data),
+                Error::<T>::RecoveryHalted
+            );
             ensure!(
                 !bridge_types::recovery::commitment_quarantined(network_id, data),
                 Error::<T>::RecoveryHalted
@@ -499,7 +572,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(8)]
-        #[pallet::weight((<T as Config>::WeightInfo::clear_pending_approval()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)))]
+        #[pallet::weight((<T as Config>::WeightInfo::clear_pending_approval()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)).saturating_add(T::DbWeight::get().writes(1)))]
         pub fn clear_pending_approval(
             origin: OriginFor<T>,
             network_id: GenericNetworkId,
@@ -516,7 +589,38 @@ pub mod pallet {
             );
             PendingApprovals::<T>::remove(network_id, data);
             Approvals::<T>::remove(network_id, data);
+            if network_id == SubNetworkId::Liberland.into() {
+                ClosedSourceWindows::<T>::insert(network_id, data, true);
+            }
             Self::deposit_event(Event::<T>::PendingApprovalCleared { network_id, data });
+            Ok(().into())
+        }
+
+        /// Record the signing source of a round that no runtime hook could
+        /// register. The network's guard verifies the evidence and decides
+        /// whether the round opens or stays held.
+        #[pallet::call_index(9)]
+        #[pallet::weight((<T as Config>::WeightInfo::register_pending_approval()).saturating_add(bridge_types::recovery::completion_weight::<T>(2)).saturating_add(T::ApprovalGuard::weight(*network_id)).saturating_add(T::ApprovalGuard::source_weight(*network_id)))]
+        pub fn register_source(
+            origin: OriginFor<T>,
+            network_id: GenericNetworkId,
+            source: <T::ApprovalGuard as ApprovalGuard>::Source,
+        ) -> DispatchResultWithPostInfo {
+            ensure_root(origin)?;
+            ensure!(
+                !bridge_types::recovery::recovery_in_progress(),
+                Error::<T>::RecoveryHalted
+            );
+            ensure!(
+                Peers::<T>::contains_key(network_id),
+                Error::<T>::PalletNotInitialized
+            );
+            let (data, opened) = T::ApprovalGuard::register_source(network_id, source)?;
+            Self::deposit_event(Event::<T>::SourceRegistered {
+                network_id,
+                data,
+                opened,
+            });
             Ok(().into())
         }
     }
@@ -616,13 +720,18 @@ pub mod pallet {
             } = call
             {
                 ensure!(
-                    !bridge_types::recovery::commitment_quarantined(*network_id, *data),
+                    T::ApprovalGuard::allowed(*network_id, *data)
+                        && !bridge_types::recovery::commitment_quarantined(*network_id, *data),
                     InvalidTransaction::Stale
                 );
                 let peers = Peers::<T>::get(network_id).ok_or(InvalidTransaction::BadSigner)?;
                 ensure!(
                     PendingApprovals::<T>::get(network_id, *data),
                     InvalidTransaction::Stale
+                );
+                ensure!(
+                    T::ApprovalGuard::signature_allowed(*network_id, signature),
+                    InvalidTransaction::BadProof
                 );
                 let public =
                     sp_io::crypto::secp256k1_ecdsa_recover_compressed(&signature.0, &data.0)

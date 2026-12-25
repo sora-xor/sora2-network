@@ -135,20 +135,34 @@ pub mod weights;
 
 mod benchmarking;
 mod contract;
+mod deposit;
 // Public host fixture tooling uses the exact native event decoder; no Wasm API changes.
 #[cfg(feature = "std")]
 pub use contract::{
     ContractEvent as PublicFixtureContractEvent, DepositEvent as PublicFixtureDepositEvent,
 };
+pub mod cutover;
 mod macros;
 pub mod migration;
 pub mod offchain;
+pub mod peer_repair;
 pub mod requests;
 mod rpc;
 #[cfg(test)]
 mod tests;
 pub mod types;
 mod util;
+mod val_master;
+mod val_rotation;
+pub use val_rotation::ValRotationAction;
+mod val_reapproval;
+pub use val_master::ValMasterDomain;
+pub use val_reapproval::ValReapproval;
+/// Bounded Substrate trie nodes for the fixed recovery checkpoint.
+pub type ValCheckpointProof = frame_support::BoundedVec<
+    frame_support::BoundedVec<u8, frame_support::traits::ConstU32<4096>>,
+    frame_support::traits::ConstU32<128>,
+>;
 
 /// Substrate node RPC URL.
 const SUB_NODE_URL: &str = "http://127.0.0.1:9954";
@@ -193,6 +207,8 @@ pub fn eth_scan_cursor_key<N: core::fmt::Debug>(network: N) -> Vec<u8> {
 pub const STORAGE_LIVE_SIGNING_GUARD_KEY: &[u8] = b"eth-bridge-ocw::live-signing-guard:v1";
 /// v2 adds exclusive, process-lifetime ownership for the entire HASHI pass.
 pub const STORAGE_SERIAL_SIGNING_GUARD_KEY: &[u8] = b"eth-bridge-ocw::live-signing-guard:v2";
+/// The host supplies this scheduling hint only to the owner of a synthetic scan cursor.
+pub const STORAGE_PRIORITY_LEASE_ACTIVE_KEY: &[u8] = b"eth-bridge-node::priority-lease-active-v1";
 pub const STORAGE_WORKER_LOCK_KEY: &[u8] = b"eth-bridge-ocw::lock";
 /// The guardian signal covered by this node's exact local observed-halt acknowledgement,
 /// as a SCALE `common::bridge_halt::GuardianHalt`. The node writes it at startup after
@@ -676,8 +692,7 @@ pub mod pallet {
         /// - `network_id` - network identifier to which the asset should be added.
         #[transactional]
         #[pallet::call_index(1)]
-        // eth-bridge pallet will be deprecated soon, so we set const weight here
-        #[pallet::weight((EXTRINSIC_FIXED_WEIGHT).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(Pallet::<T>::signing_commitment_weight(0)).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
         pub fn add_asset(
             origin: OriginFor<T>,
             asset_id: AssetIdOf<T>,
@@ -714,8 +729,7 @@ pub mod pallet {
         /// - `network_id` - network identifier.
         #[transactional]
         #[pallet::call_index(2)]
-        // eth-bridge pallet will be deprecated soon, so we set const weight here
-        #[pallet::weight((EXTRINSIC_FIXED_WEIGHT).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(Pallet::<T>::signing_commitment_weight((name.len() as u64).saturating_add(symbol.len() as u64))).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
         pub fn add_sidechain_token(
             origin: OriginFor<T>,
             token_address: EthAddress,
@@ -765,7 +779,7 @@ pub mod pallet {
         /// - `network_id` - network identifier.
         #[transactional]
         #[pallet::call_index(3)]
-        #[pallet::weight((<T as Config>::WeightInfo::transfer_to_sidechain()).saturating_add(bridge_types::recovery::completion_weight::<T>(8)))]
+        #[pallet::weight(<T as Config>::WeightInfo::transfer_to_sidechain().saturating_add(Pallet::<T>::signing_commitment_weight(0)).saturating_add(bridge_types::recovery::completion_weight::<T>(8)))]
         pub fn transfer_to_sidechain(
             origin: OriginFor<T>,
             asset_id: AssetIdOf<T>,
@@ -805,7 +819,7 @@ pub mod pallet {
 
         #[transactional]
         #[pallet::call_index(4)]
-        #[pallet::weight((<T as Config>::WeightInfo::request_from_sidechain().saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(crate::recovery::resolution_weight::<T>())).saturating_add(bridge_types::recovery::completion_weight::<T>(16)))]
+        #[pallet::weight(<T as Config>::WeightInfo::request_from_sidechain().saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(crate::recovery::resolution_weight::<T>()).saturating_add(if matches!(kind, IncomingRequestKind::Transaction(k) if k.peer_change_direction().is_some()) { T::DbWeight::get().reads_writes(41, 2).saturating_add(Weight::from_parts(0, 41 * 4096 + 2 * 131072)) } else { Weight::zero() }).saturating_add(if matches!(kind, IncomingRequestKind::Transaction(IncomingTransactionRequestKind::TransferAt(_))) { Pallet::<T>::deposit_marker_read_weight(26) } else { Pallet::<T>::deposit_marker_read_weight(4) }).saturating_add(bridge_types::recovery::completion_weight::<T>(16)))]
         pub fn request_from_sidechain(
             origin: OriginFor<T>,
             eth_tx_hash: H256,
@@ -832,15 +846,35 @@ pub mod pallet {
                         kind != IncomingTransactionRequestKind::TransferXOR,
                         Error::<T>::Unavailable
                     );
-                    OffchainRequest::LoadIncoming(LoadIncomingRequest::Transaction(
-                        LoadIncomingTransactionRequest::new(
-                            from.clone(),
-                            eth_tx_hash,
-                            timepoint,
-                            kind,
-                            network_id,
-                        ),
-                    ))
+                    if let IncomingTransactionRequestKind::TransferAt(index) = kind {
+                        Self::validate_public_deposit_hint(network_id, eth_tx_hash, index)?;
+                    }
+                    let load = LoadIncomingTransactionRequest::new(
+                        from.clone(),
+                        eth_tx_hash,
+                        timepoint,
+                        kind,
+                        network_id,
+                    );
+                    let request = if let Some(added) = kind.peer_change_direction() {
+                        let (operation, _, expected_added) =
+                            PendingPeerOperation::<T>::get(network_id, kind.is_compat())
+                                .ok_or(Error::<T>::NoPendingPeer)?;
+                        ensure!(
+                            expected_added == added && PendingPeer::<T>::contains_key(network_id),
+                            Error::<T>::WrongPendingPeer
+                        );
+                        if network_id == T::GetEthNetworkId::get()
+                            && ValMasterRequestEpoch::<T>::contains_key(operation)
+                        {
+                            LoadIncomingRequest::GovernedPeerChange(load, operation)
+                        } else {
+                            LoadIncomingRequest::PeerChange(load, operation)
+                        }
+                    } else {
+                        LoadIncomingRequest::Transaction(load)
+                    };
+                    OffchainRequest::LoadIncoming(request)
                 }
                 IncomingRequestKind::Meta(kind) => {
                     ensure!(
@@ -869,7 +903,7 @@ pub mod pallet {
         /// - `request` - an incoming request.
         /// - `network_id` - network identifier.
         #[pallet::call_index(5)]
-        #[pallet::weight((<T as Config>::WeightInfo::finalize_incoming_request().saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(crate::recovery::resolution_weight::<T>())).saturating_add(bridge_types::recovery::completion_weight::<T>(32)))]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_incoming_request().saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(crate::recovery::resolution_weight::<T>()).saturating_add(Pallet::<T>::control_acknowledgement_weight()).saturating_add(Pallet::<T>::deposit_marker_read_weight(4)).saturating_add(bridge_types::recovery::completion_weight::<T>(32)))]
         pub fn finalize_incoming_request(
             origin: OriginFor<T>,
             hash: H256,
@@ -900,8 +934,7 @@ pub mod pallet {
 
         #[transactional]
         #[pallet::call_index(6)]
-        // eth-bridge pallet will be deprecated soon, so we set const weight here
-        #[pallet::weight((EXTRINSIC_FIXED_WEIGHT).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(Pallet::<T>::signing_commitment_weight(0).saturating_mul(2)).saturating_add(T::DbWeight::get().writes(2)).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
         pub fn add_peer(
             origin: OriginFor<T>,
             account_id: <T as frame_system::pallet::Config>::AccountId,
@@ -953,8 +986,7 @@ pub mod pallet {
 
         #[transactional]
         #[pallet::call_index(7)]
-        // eth-bridge pallet will be deprecated soon, so we set const weight here
-        #[pallet::weight((EXTRINSIC_FIXED_WEIGHT).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(Pallet::<T>::signing_commitment_weight(0).saturating_mul(2)).saturating_add(T::DbWeight::get().writes(2)).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
         pub fn remove_peer(
             origin: OriginFor<T>,
             account_id: <T as frame_system::pallet::Config>::AccountId,
@@ -1025,8 +1057,7 @@ pub mod pallet {
 
         #[transactional]
         #[pallet::call_index(8)]
-        // eth-bridge pallet will be deprecated soon, so we set const weight here
-        #[pallet::weight((EXTRINSIC_FIXED_WEIGHT).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(Pallet::<T>::signing_commitment_weight(0)).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
         pub fn prepare_for_migration(
             origin: OriginFor<T>,
             network_id: BridgeNetworkId<T>,
@@ -1068,8 +1099,7 @@ pub mod pallet {
 
         #[transactional]
         #[pallet::call_index(9)]
-        // eth-bridge pallet will be deprecated soon, so we set const weight here
-        #[pallet::weight((EXTRINSIC_FIXED_WEIGHT).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(Pallet::<T>::signing_commitment_weight((erc20_native_tokens.len() as u64).saturating_mul(32))).saturating_add(T::DbWeight::get().reads_writes(2, 1)).saturating_add(Weight::from_parts(0, 8192)).saturating_add(bridge_types::recovery::completion_weight::<T>(4)))]
         pub fn migrate(
             origin: OriginFor<T>,
             new_contract_address: EthAddress,
@@ -1108,7 +1138,7 @@ pub mod pallet {
         ///
         /// Can only be called by a bridge account.
         #[pallet::call_index(10)]
-        #[pallet::weight((<T as Config>::WeightInfo::register_incoming_request().saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(crate::recovery::resolution_weight::<T>())).saturating_add(bridge_types::recovery::completion_weight::<T>(24)))]
+        #[pallet::weight(<T as Config>::WeightInfo::register_incoming_request().saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(crate::recovery::resolution_weight::<T>()).saturating_add(if matches!(incoming_request, IncomingRequest::ChangePeers(_) | IncomingRequest::ChangePeersCompat(_) | IncomingRequest::Migrate(_)) { Pallet::<T>::control_acknowledgement_weight() } else { Weight::zero() }).saturating_add(Pallet::<T>::deposit_marker_read_weight(12)).saturating_add(bridge_types::recovery::completion_weight::<T>(24)))]
         pub fn register_incoming_request(
             origin: OriginFor<T>,
             incoming_request: IncomingRequest<T>,
@@ -1120,6 +1150,10 @@ pub mod pallet {
             debug!("called register_incoming_request");
             let net_id = incoming_request.network_id();
             let _ = Self::ensure_bridge_account(origin, net_id)?;
+            ensure!(
+                !matches!(incoming_request, IncomingRequest::DepositLog(..)),
+                Error::<T>::IncomingRequestHashMismatch
+            );
             Self::register_incoming_request_inner(
                 &OffchainRequest::incoming(incoming_request),
                 net_id,
@@ -1143,8 +1177,8 @@ pub mod pallet {
                     <T as Config>::WeightInfo::finalize_incoming_request()
                 } else {
                     <T as Config>::WeightInfo::abort_request()
-                }).saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight())
-        }).saturating_add(bridge_types::recovery::completion_weight::<T>(64)))]
+                }).saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(if matches!(load_incoming_request, LoadIncomingRequest::PeerChange(..) | LoadIncomingRequest::GovernedPeerChange(..)) || matches!(incoming_request_result, Ok(IncomingRequest::ChangePeers(_) | IncomingRequest::ChangePeersCompat(_) | IncomingRequest::Migrate(_))) { Pallet::<T>::control_acknowledgement_weight().saturating_mul(3) } else { Weight::zero() })
+        }).saturating_add(if matches!(load_incoming_request, LoadIncomingRequest::DepositLog(..) | LoadIncomingRequest::LegacyDepositLog(..)) { Pallet::<T>::deposit_replay_weight() } else { Pallet::<T>::deposit_marker_read_weight(20) }).saturating_add(bridge_types::recovery::completion_weight::<T>(64)))]
         pub fn import_incoming_request(
             origin: OriginFor<T>,
             load_incoming_request: LoadIncomingRequest<T>,
@@ -1187,8 +1221,16 @@ pub mod pallet {
             let author = ensure_signed(origin)?;
             let net_id = network_id;
             let target = Self::ensure_peer(&author, net_id)
-                .and_then(|_| Self::retryable_outgoing_request(net_id, hash))
-                .map_err(|error| Self::approval_rejection(net_id, hash, error))?;
+                .and_then(|_| Self::retryable_outgoing_request(net_id, hash).map_err(Into::into))
+                .map_err(|error| Self::approval_rejection(net_id, hash, error, Weight::zero()))?;
+            Self::ensure_new_approval_allowed(&target.0, hash).map_err(|error| {
+                Self::approval_rejection(
+                    net_id,
+                    hash,
+                    error.into(),
+                    Self::approval_payload_checks_weight(),
+                )
+            })?;
             Self::inner_approve_request(target, ocw_public, hash, signature_params, author, net_id)
                 // Validation and preparation reconcile the same pre-dispatch
                 // signatures too. Refund only unused recovery work, keeping the
@@ -1214,7 +1256,7 @@ pub mod pallet {
         ///
         /// Can only be called from a bridge account.
         #[pallet::call_index(13)]
-        #[pallet::weight((<T as Config>::WeightInfo::abort_request().saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight())).saturating_add(bridge_types::recovery::completion_weight::<T>(24)))]
+        #[pallet::weight(<T as Config>::WeightInfo::abort_request().saturating_mul(3).saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight()).saturating_add(Pallet::<T>::control_acknowledgement_weight()).saturating_add(Pallet::<T>::deposit_marker_read_weight(4)).saturating_add(bridge_types::recovery::completion_weight::<T>(24)))]
         pub fn abort_request(
             origin: OriginFor<T>,
             hash: H256,
@@ -1347,7 +1389,7 @@ pub mod pallet {
                 matches!(
                     status,
                     RequestStatus::Failed(_) | RequestStatus::Broken(_, _)
-                ),
+                ) && !matches!(status, RequestStatus::Broken(_, reason) if reason == Error::<T>::CutoverReconciliationRequired.into()),
                 Error::<T>::RequestStatusNotResettable
             );
             ensure!(
@@ -1397,8 +1439,10 @@ pub mod pallet {
             hash: H256,
         ) -> DispatchResultWithPostInfo {
             let _ = ensure_signed(origin)?;
-            let request = Self::finalizable_outgoing_request(network_id, hash)
-                .map_err(|error| Self::approval_rejection(network_id, hash, error))?;
+            let request =
+                Self::finalizable_outgoing_request(network_id, hash).map_err(|error| {
+                    Self::approval_rejection(network_id, hash, error, Weight::zero())
+                })?;
             // Applied signed transactions perform these pre-signature checks in
             // both validate and prepare. Capture their byte bound before local
             // finalization can change any request or bridge metadata. The extra
@@ -1491,6 +1535,136 @@ pub mod pallet {
             SidechainAssetPrecision::<T>::insert(network_id, &asset_id, sidechain_precision);
             Ok(().into())
         }
+        /// Configure the verified VAL proxy implementation on Ethereum mainnet.
+        #[pallet::call_index(21)]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(T::DbWeight::get().reads_writes(8, 4)).saturating_add(Weight::from_parts(0, 32 * 1024)))]
+        pub fn set_val_master_domain(
+            origin: OriginFor<T>,
+            domain: Option<ValMasterDomain>,
+        ) -> DispatchResultWithPostInfo {
+            ensure_root(origin)?;
+            if let Some(config) = &domain {
+                Self::validate_val_master_domain(config)?;
+            }
+            if ValMasterSigningDomain::<T>::get() != domain {
+                let mut epoch = ValMasterEpoch::<T>::get();
+                if let Some(config) = domain {
+                    if ValMasterDomainHistory::<T>::get(epoch) != Some(config) {
+                        epoch = epoch
+                            .checked_add(1)
+                            .ok_or(Error::<T>::InvalidFunctionInput)?;
+                        ensure!(
+                            !ValMasterDomainHistory::<T>::contains_key(epoch),
+                            Error::<T>::InvalidFunctionInput
+                        );
+                        ValMasterDomainHistory::<T>::insert(epoch, config);
+                        ValMasterEpoch::<T>::put(epoch);
+                    }
+                }
+                ValMasterDomainChangedAt::<T>::put(frame_system::Pallet::<T>::block_number());
+                ValMasterSigningDomain::<T>::set(domain);
+                Self::deposit_event(Event::ValMasterDomainChanged(epoch, domain));
+            }
+            Ok(().into())
+        }
+
+        /// Attest a finalized post-upgrade Ethereum block for a previously
+        /// debited VAL withdrawal. Each peer independently verifies the anchor.
+        #[pallet::call_index(22)]
+        #[pallet::weight(Pallet::<T>::val_reapproval_weight())]
+        #[frame_support::transactional]
+        pub fn reauthorize_val_withdrawal(
+            origin: OriginFor<T>,
+            hash: H256,
+            ethereum_height: u64,
+            ethereum_hash: H256,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            Self::reauthorize_val(
+                hash,
+                ethereum_height,
+                ethereum_hash,
+                None,
+                &Default::default(),
+            )
+        }
+
+        /// Reconcile both exact legs of the pending governance-authorized Ethereum peer change.
+        #[pallet::call_index(23)]
+        #[pallet::weight(EXTRINSIC_FIXED_WEIGHT.saturating_add(T::DbWeight::get().reads_writes(124, 30))
+            .saturating_add(Weight::from_parts(2_000_000_000, 1024 * 1024)))]
+        #[frame_support::transactional]
+        pub fn reconcile_val_peer_rotation(
+            origin: OriginFor<T>,
+            primary: H256,
+            compat: H256,
+            action: ValRotationAction,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            Self::reconcile_val_rotation(primary, compat, action)
+        }
+
+        /// Attest an original finalized VAL transfer recorded before BridgeProxy tracked
+        /// it. Governance attests the original quorum and the independent settlement and
+        /// refund review. The proof authenticates the retained native state at the checkpoint.
+        #[pallet::call_index(24)]
+        #[pallet::weight(Pallet::<T>::val_reapproval_weight())]
+        #[frame_support::transactional]
+        pub fn reauthorize_val_withdrawal_with_history(
+            origin: OriginFor<T>,
+            hash: H256,
+            ethereum_height: u64,
+            ethereum_hash: H256,
+            custody_review: H256,
+            checkpoint_proof: ValCheckpointProof,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            ensure!(
+                !custody_review.is_zero() && !checkpoint_proof.is_empty(),
+                Error::<T>::InvalidFunctionInput
+            );
+            ensure!(
+                ValCustodyReviewDecisions::<T>::get(hash)
+                    == Some((
+                        ethereum_height,
+                        ethereum_hash,
+                        custody_review,
+                        ValMasterEpoch::<T>::get()
+                    )),
+                Error::<T>::CustodyReviewRequired
+            );
+            Self::reauthorize_val(
+                hash,
+                ethereum_height,
+                ethereum_hash,
+                Some(custody_review),
+                &checkpoint_proof,
+            )?;
+            ValCustodyReviewDecisions::<T>::remove(hash);
+            Ok(())
+        }
+        /// Record the bridge multisig's independent reconciliation for a single historical
+        /// claim. The attestation alone never opens a signing round. None revokes it.
+        #[pallet::call_index(25)]
+        #[pallet::weight(Pallet::<T>::val_reapproval_weight())]
+        pub fn record_val_custody_review(
+            origin: OriginFor<T>,
+            hash: H256,
+            ethereum_height: u64,
+            ethereum_hash: H256,
+            custody_review: Option<H256>,
+        ) -> DispatchResult {
+            let network = T::GetEthNetworkId::get();
+            let bridge = Self::ensure_bridge_account(origin, network).map_err(|e| e.error)?;
+            Self::set_val_custody_decision(
+                network,
+                &bridge,
+                hash,
+                ethereum_height,
+                ethereum_hash,
+                custody_review,
+            )
+        }
     }
 
     #[pallet::event]
@@ -1514,6 +1688,15 @@ pub mod pallet {
         RegisterRequestFailed(H256, DispatchError),
         /// Operators cleared stored signatures for a request. [Request Hash]
         RequestSignaturesCleared(H256),
+        ValMasterDomainChanged(u64, Option<ValMasterDomain>),
+        /// The historical request remains in custody pending governed reconciliation.
+        CutoverRequestHeld(H256),
+        /// The enactment queue could not be classified within the configured bounds.
+        CutoverQueueUnreadable,
+        /// Original withdrawal, new approval digest and attested Ethereum block.
+        ValWithdrawalReauthorized(H256, H256, u64, H256),
+        /// Historical request, Ethereum anchor and the reviewed evidence commitment.
+        ValCustodyReviewRecorded(H256, u64, H256, Option<H256>),
     }
 
     #[cfg_attr(test, derive(PartialEq, Eq))]
@@ -1683,7 +1866,7 @@ pub mod pallet {
         RequestsQueueFull,
         /// Signatures can only be reset when a request failed or is broken.
         RequestStatusNotResettable,
-        /// Creation of weak legacy-signature-domain requests is disabled for this network.
+        /// The historical signing format cannot safely authorize this request.
         WeakLegacySigningDisabled,
         /// Expected Ethereum network.
         ExpectedEthNetwork,
@@ -1716,6 +1899,11 @@ pub mod pallet {
         PublicApprovalsRequireSettlement,
         /// Too few valid signatures from the current peer set.
         InsufficientCurrentApprovals,
+        /// The native finalized state and the worker do not authorize the same signature.
+        FinalizedApprovalUnavailable,
+        CutoverReconciliationRequired,
+        /// The bridge multisig has not confirmed this claim, anchor and custody review.
+        CustodyReviewRequired,
     }
 
     impl<T: Config> Error<T> {
@@ -1727,6 +1915,7 @@ pub mod pallet {
                 | Self::FailedToSignMessage
                 | Self::FailedToLoadSidechainNodeParams
                 | Self::FailedToLoadIsUsed
+                | Self::FinalizedApprovalUnavailable
                 | Self::JsonDeserializationError => true,
                 _ => false,
             }
@@ -1758,6 +1947,11 @@ pub mod pallet {
     pub type LoadToIncomingRequestHash<T: Config> =
         StorageDoubleMap<_, Twox64Concat, BridgeNetworkId<T>, Identity, H256, H256, ValueQuery>;
 
+    /// First eligible receipt-local ordinal agreed by peers for a multi-deposit transaction.
+    #[pallet::storage]
+    pub type DepositFirstLog<T: Config> =
+        StorageDoubleMap<_, Twox64Concat, BridgeNetworkId<T>, Identity, H256, u32>;
+
     /// Requests statuses.
     #[pallet::storage]
     #[pallet::getter(fn request_status)]
@@ -1776,6 +1970,76 @@ pub mod pallet {
         frame_system::pallet_prelude::BlockNumberFor<T>,
         ValueQuery,
     >;
+
+    /// Exact Ethereum signing digest at registration. Historical requests
+    /// without a commitment cannot acquire new approvals.
+    #[pallet::storage]
+    pub type OutgoingSigningDigests<T: Config> =
+        StorageDoubleMap<_, Twox64Concat, BridgeNetworkId<T>, Identity, H256, [u8; 32]>;
+
+    #[pallet::storage]
+    pub type LegacyValApprovalPeers<T: Config> = StorageValue<_, BTreeSet<T::AccountId>>;
+    #[pallet::storage]
+    pub type ReauthorizedValWithdrawals<T: Config> = StorageMap<_, Identity, H256, ValReapproval>;
+
+    /// Independent custody decision, consumed by a successful matching Root reapproval.
+    #[pallet::storage]
+    pub type ValCustodyReviewDecisions<T: Config> =
+        StorageMap<_, Identity, H256, (u64, H256, H256, u64), OptionQuery>;
+    #[pallet::storage]
+    pub type ValMasterSigningDomain<T: Config> = StorageValue<_, ValMasterDomain, OptionQuery>;
+    #[pallet::storage]
+    pub type ValMasterEpoch<T: Config> = StorageValue<_, u64, ValueQuery>;
+    /// Immutable reviewed configurations, available for recognizing earlier receipts.
+    #[pallet::storage]
+    pub type ValMasterDomainHistory<T: Config> = StorageMap<_, Twox64Concat, u64, ValMasterDomain>;
+    /// Observed implementation and bytecode must have been authorized for this exact request.
+    #[pallet::storage]
+    pub type ValMasterReceiptEpoch<T: Config> =
+        StorageDoubleMap<_, Identity, H256, Blake2_128Concat, (H160, H256), u64>;
+    /// Finality anchor for implementation changes that preserve the Ethereum wire digest.
+    #[pallet::storage]
+    pub type ValMasterDomainChangedAt<T: Config> = StorageValue<_, BlockNumberFor<T>>;
+    #[pallet::storage]
+    pub type ValMasterRequestEpoch<T: Config> = StorageMap<_, Identity, H256, u64>;
+    // Acknowledgements for the current governed operation, keyed by each exact leg.
+    #[pallet::storage]
+    pub type ValMasterPeerAck<T: Config> = StorageMap<_, Identity, H256, H256, OptionQuery>;
+    /// The native effects of this re-opened peer leg completed before its latest rebind.
+    #[pallet::storage]
+    pub type ValPeerApplied<T: Config> = StorageMap<_, Identity, H256, ()>;
+    #[pallet::storage]
+    pub type ValPeerReboundAt<T: Config> = StorageMap<_, Identity, H256, BlockNumberFor<T>>;
+    /// Previous votes remain auditable under the exact request and retired generation.
+    #[pallet::storage]
+    pub type ValPeerRetiredVotes<T: Config> = StorageDoubleMap<
+        _,
+        Identity,
+        H256,
+        Twox64Concat,
+        u64,
+        (
+            RequestStatus,
+            BTreeSet<SignatureParams>,
+            BTreeSet<T::AccountId>,
+        ),
+    >;
+    /// This precise legacy pair was authenticated by the mainnet cutover inventory.
+    #[pallet::storage]
+    pub type LegacyValRotationPair<T: Config> = StorageValue<_, (H256, H256)>;
+    #[pallet::storage]
+    pub type LegacyValRotationProgress<T: Config> =
+        StorageMap<_, Identity, H256, (H256, EthPeersSync, Option<H256>)>;
+
+    /// Legacy approvals and custody remain unchanged until an authenticated resolution.
+    #[pallet::storage]
+    pub type AwaitingReconciliation<T: Config> =
+        StorageDoubleMap<_, Twox64Concat, BridgeNetworkId<T>, Identity, H256, ()>;
+
+    /// Cutover proof that this Pending VAL transfer still held its original native reservation.
+    #[pallet::storage]
+    pub type ReservedValCutover<T: Config> =
+        StorageDoubleMap<_, Twox64Concat, BridgeNetworkId<T>, Identity, H256, Balance>;
 
     /// Outgoing requests approvals.
     #[pallet::storage]
@@ -1900,6 +2164,18 @@ pub mod pallet {
         <T as frame_system::pallet::Config>::AccountId,
     >;
 
+    /// Current native peer operation for each of the main and compatibility contracts.
+    /// These two fixed slots are cleared upon completion of the rotation.
+    #[pallet::storage]
+    pub(super) type PendingPeerOperation<T: Config> = StorageDoubleMap<
+        _,
+        Twox64Concat,
+        BridgeNetworkId<T>,
+        Twox64Concat,
+        bool,
+        (H256, EthAddress, bool),
+    >;
+
     /// Used for compatibility with XOR and VAL contracts.
     #[pallet::storage]
     pub(super) type PendingEthPeersSync<T: Config> = StorageValue<_, EthPeersSync, ValueQuery>;
@@ -1928,6 +2204,17 @@ pub mod pallet {
         <T as frame_system::pallet::Config>::AccountId,
         EthAddress,
         ValueQuery,
+    >;
+
+    /// One-time mainnet binding repair and ownership of its two consumer references.
+    #[pallet::storage]
+    pub type RepairedPeerReferences<T: Config> = StorageDoubleMap<
+        _,
+        Twox64Concat,
+        BridgeNetworkId<T>,
+        Blake2_128Concat,
+        T::AccountId,
+        crate::peer_repair::Reference,
     >;
 
     /// Multi-signature bridge peers' account. `None` if there is no account and network with the given ID.
@@ -1993,6 +2280,11 @@ pub mod pallet {
     pub fn DefaultForBridgeSignatureVersion() -> BridgeSignatureVersion {
         BridgeSignatureVersion::V3
     }
+
+    /// The single root-authorized destination and request hash for this migration.
+    #[pallet::storage]
+    pub(super) type PendingMigrationTarget<T: Config> =
+        StorageMap<_, Twox64Concat, BridgeNetworkId<T>, (H256, EthAddress)>;
 
     #[pallet::storage]
     #[pallet::getter(fn pending_bridge_signature_version)]
@@ -2203,12 +2495,17 @@ impl<T: Config> Pallet<T> {
         );
         match call {
             Call::register_incoming_request { incoming_request } => {
+                ensure!(
+                    !matches!(incoming_request, IncomingRequest::DepositLog(..)),
+                    Error::<T>::IncomingRequestHashMismatch
+                );
                 Self::validate_fresh_incoming(incoming_request, network)?
             }
             Call::import_incoming_request {
                 load_incoming_request,
                 incoming_request_result,
             } => {
+                Self::validate_deposit_import(load_incoming_request, incoming_request_result)?;
                 load_incoming_request.validate()?;
                 let hash = load_incoming_request.hash();
                 let retained = Self::retained_recovery_load(load_incoming_request)?;
@@ -2228,11 +2525,9 @@ impl<T: Config> Pallet<T> {
                 );
                 if let Ok(incoming) = incoming_request_result {
                     ensure!(incoming.network_id() == network, Error::<T>::UnknownNetwork);
-                    ensure!(
-                        incoming.hash() == hash,
-                        Error::<T>::IncomingRequestHashMismatch
-                    );
-                    Self::validate_fresh_incoming(incoming, network)?;
+                    let replay_key = incoming.replay_key();
+                    ensure!(replay_key == hash, Error::<T>::IncomingRequestHashMismatch);
+                    Self::validate_fresh_incoming_with_key(incoming, network, replay_key)?;
                 }
             }
             Call::finalize_incoming_request { hash, .. } => {
@@ -2247,6 +2542,7 @@ impl<T: Config> Pallet<T> {
                     Error::<T>::ExpectedPendingRequest
                 );
                 crate::recovery::ensure_incoming_active::<T>(incoming)?;
+                incoming.ensure_control_binding()?;
                 incoming.validate()?;
             }
             Call::abort_request { hash, .. } => {
@@ -2269,17 +2565,46 @@ impl<T: Config> Pallet<T> {
         Ok(true)
     }
 
+    fn control_acknowledgement_weight() -> Weight {
+        if crate::recovery::recovery_in_progress() {
+            // The halted recovery wrapper permits authenticated transfers only.
+            return Weight::zero();
+        }
+        // Admission and dispatch check the bound load, outgoing status and active
+        // generation. Settlement reads both operation slots and the reciprocal
+        // acknowledgement, then updates the pending peer and synchronization slots.
+        // Raw replay links and both external-transaction quarantine markers are
+        // checked during admission, registration and finalization. Allow up to
+        // sixteen resolutions across repeated protocol checks and dispatch, each
+        // with five additional reads to identify a failed first deposit. These
+        // resolutions read the same five keys for a given external transaction.
+        T::DbWeight::get()
+            .reads_writes(176, 5)
+            .saturating_add(Weight::from_parts(0, 101 * 4096))
+    }
+
     fn validate_fresh_incoming(
         incoming: &IncomingRequest<T>,
         network: T::NetworkId,
     ) -> DispatchResult {
-        crate::recovery::ensure_incoming_active::<T>(incoming)?;
+        Self::validate_fresh_incoming_with_key(incoming, network, incoming.replay_key())
+    }
+
+    fn validate_fresh_incoming_with_key(
+        incoming: &IncomingRequest<T>,
+        network: T::NetworkId,
+        replay_key: H256,
+    ) -> DispatchResult {
+        // Admission is read-only. Reuse the resolved identity for quarantine,
+        // deposit slot ownership and the existing-incoming check.
+        crate::recovery::ensure_incoming_active_with_key::<T>(incoming, || replay_key)?;
+        Self::ensure_registration_replay_slot(incoming, replay_key)?;
         ensure!(
             crate::recovery::inbound_allowed::<T>(),
             Error::<T>::RecoveryHalted
         );
         ensure!(
-            !LoadToIncomingRequestHash::<T>::contains_key(network, incoming.hash()),
+            !LoadToIncomingRequestHash::<T>::contains_key(network, replay_key),
             Error::<T>::RequestIsAlreadyRegistered
         );
         let hash = OffchainRequest::incoming(incoming.clone()).hash();
@@ -2296,6 +2621,7 @@ impl<T: Config> Pallet<T> {
             RequestsQueue::<T>::get(network).len() < T::MaxRequestsPerQueue::get() as usize,
             Error::<T>::RequestsQueueFull
         );
+        incoming.ensure_control_binding()?;
         incoming.validate()
     }
 
@@ -2306,32 +2632,12 @@ impl<T: Config> Pallet<T> {
         author: &T::AccountId,
         network: T::NetworkId,
     ) -> DispatchResult {
-        ensure!(
-            !crate::recovery::recovery_in_progress(),
-            Error::<T>::RecoveryHalted
-        );
-        crate::recovery::ensure_outgoing_active::<T>(network, *hash)?;
         Self::ensure_peer(author, network)?;
-        let request = Requests::<T>::get(network, hash)
-            .and_then(|request| request.into_outgoing().map(|x| x.0))
-            .ok_or(Error::<T>::UnknownRequest)?;
-        ensure!(request.network_id() == network, Error::<T>::UnknownNetwork);
-        let status = RequestStatuses::<T>::get(network, hash).ok_or(Error::<T>::UnknownRequest)?;
-        ensure!(
-            Self::outgoing_finalization_retryable(&status),
-            Error::<T>::RequestIsNotReady
-        );
-        ensure!(
-            !Self::is_decommissioned_legacy_ethereum_xor_outgoing_transfer_request(network, hash),
-            Error::<T>::DeprecatedLegacyXor
-        );
-        ensure!(
-            !Self::outgoing_finalization_retryable(&status) || !request.should_be_skipped(),
-            Error::<T>::RequestIsNotReady
-        );
+        let (request, status) = Self::new_outgoing_approval_target(network, *hash)?;
         let encoded = request.to_eth_abi(*hash)?;
+        let prepared = Self::committed_approval_message(network, *hash, encoded.as_raw())?;
         ensure!(
-            Self::verify_message(encoded.as_raw(), signature, public, author),
+            Self::verify_prepared_approval(&prepared, signature, public, author),
             Error::<T>::InvalidSignature
         );
         let (approvals, approvers, _) =
@@ -2349,6 +2655,49 @@ impl<T: Config> Pallet<T> {
             );
         }
         Ok(())
+    }
+
+    /// Charge for the registration-time commitment, including the V3 ABI heads
+    /// and bounded asset metadata. Variable token lists and strings are extra.
+    pub fn signing_commitment_weight(variable_bytes: u64) -> Weight {
+        Self::approval_message_weight(1024u64.saturating_add(variable_bytes))
+            .saturating_add(T::DbWeight::get().reads_writes(40, 3))
+            .saturating_add(Weight::from_parts(0, 40 * 4096))
+    }
+
+    fn registration_digest(
+        request: &OutgoingRequest<T>,
+        hash: H256,
+        resubmission: bool,
+    ) -> Result<[u8; 32], DispatchError> {
+        request.ensure_signing_domain()?;
+        if request.requires_val_master_domain() {
+            request.ensure_val_master_actors()?;
+        }
+        if request.network_id() == T::GetEthNetworkId::get() {
+            if let Some((account, address, added, _)) = request.peer_change() {
+                Self::ensure_val_rotation_mapping(request.network_id(), account, address, !added)?;
+            }
+        }
+        let encoded = request.to_eth_abi_for_registration(hash)?;
+        let digest = common::eth::prepare_message(encoded.as_raw()).serialize();
+        if resubmission {
+            let network = request.network_id();
+            if request.requires_val_master_domain() {
+                Self::ensure_val_master_epoch(hash)?;
+            }
+            match OutgoingSigningDigests::<T>::get(network, hash) {
+                Some(original) => ensure!(original == digest, Error::<T>::InvalidSignature),
+                None => ensure!(
+                    !matches!(
+                        Requests::<T>::get(network, hash),
+                        Some(OffchainRequest::Outgoing(..))
+                    ),
+                    Error::<T>::RequestIsNotReady
+                ),
+            }
+        }
+        Ok(digest)
     }
 
     /// Registers the given off-chain request.
@@ -2379,18 +2728,6 @@ impl<T: Config> Pallet<T> {
                     || outgoing_req.is_allowed_during_migration(),
                 Error::<T>::ContractIsInMigrationStage
             );
-            if outgoing_req.uses_weak_signature_domain() {
-                // Transitional exception: ETH peer-management requests still need to support
-                // legacy-signature domains for old-contract compatibility.
-                let is_eth_peer_request = matches!(
-                    outgoing_req,
-                    OutgoingRequest::AddPeer(_)
-                        | OutgoingRequest::RemovePeer(_)
-                        | OutgoingRequest::AddPeerCompat(_)
-                        | OutgoingRequest::RemovePeerCompat(_)
-                ) && net_id == T::GetEthNetworkId::get();
-                ensure!(is_eth_peer_request, Error::<T>::WeakLegacySigningDisabled);
-            }
             if let OutgoingRequest::AddAsset(add_asset_request) = outgoing_req {
                 ensure!(
                     !Self::is_add_asset_request_pending(net_id, add_asset_request.asset_id),
@@ -2404,15 +2741,55 @@ impl<T: Config> Pallet<T> {
             }
         }
         let hash = request.hash();
-        let can_resubmit = RequestStatuses::<T>::get(net_id, &hash)
-            .map(|status| matches!(status, RequestStatus::Failed(_)))
-            .unwrap_or(false);
-        if !can_resubmit {
+        let previous = Requests::<T>::get(net_id, hash);
+        if matches!(request, OffchainRequest::LoadIncoming(_))
+            && !crate::recovery::maintenance_inbound_active::<T>()
+        {
             ensure!(
-                Requests::<T>::get(net_id, &hash).is_none(),
-                Error::<T>::DuplicatedRequest
+                !Self::has_pre_index_incoming(net_id, hash)
+                    && (previous.is_some()
+                        || (!Requests::<T>::contains_key(net_id, hash)
+                            && !RequestStatuses::<T>::contains_key(net_id, hash))),
+                Error::<T>::RequestIsAlreadyRegistered
             );
         }
+        let can_resubmit = matches!(
+            RequestStatuses::<T>::get(net_id, hash),
+            Some(RequestStatus::Failed(_))
+        );
+        let deposit_load = matches!(
+            request,
+            OffchainRequest::LoadIncoming(
+                LoadIncomingRequest::DepositLog(..) | LoadIncomingRequest::LegacyDepositLog(..)
+            )
+        );
+        let governed_hint = matches!(
+            request,
+            OffchainRequest::LoadIncoming(LoadIncomingRequest::GovernedPeerChange(..))
+        );
+        // A public caller can supply an arbitrary raw hash, including a governed
+        // leg's derived key. Only an unconsumed, unsigned native hint may yield.
+        let displaced_author = match previous.as_ref() {
+            Some(
+                old @ OffchainRequest::LoadIncoming(
+                    LoadIncomingRequest::Transaction(_) | LoadIncomingRequest::PeerChange(..),
+                ),
+            ) if (governed_hint || deposit_load)
+                && Self::unconsumed_public_transaction_load(net_id, hash) =>
+            {
+                Some(crate::recovery::incoming_index_author::<T>(old)?)
+            }
+            Some(OffchainRequest::LoadIncoming(LoadIncomingRequest::GovernedPeerChange(..)))
+                if !governed_hint && !deposit_load =>
+            {
+                return Err(Error::<T>::DuplicatedRequest.into());
+            }
+            _ => None,
+        };
+        ensure!(
+            previous.is_none() || can_resubmit || displaced_author.is_some(),
+            Error::<T>::DuplicatedRequest
+        );
         if matches!(request, OffchainRequest::LoadIncoming(_)) {
             ensure!(
                 !LoadToIncomingRequestHash::<T>::contains_key(net_id, hash),
@@ -2422,7 +2799,11 @@ impl<T: Config> Pallet<T> {
             // import whose Sidechain timepoint predates explicit tombstones.
             if matches!(
                 request,
-                OffchainRequest::LoadIncoming(LoadIncomingRequest::Transaction(_))
+                OffchainRequest::LoadIncoming(
+                    LoadIncomingRequest::Transaction(_)
+                        | LoadIncomingRequest::PeerChange(_, _)
+                        | LoadIncomingRequest::GovernedPeerChange(..)
+                )
             ) && matches!(
                 RequestStatuses::<T>::get(net_id, hash),
                 Some(RequestStatus::Failed(_))
@@ -2440,7 +2821,28 @@ impl<T: Config> Pallet<T> {
         );
         let index_author = crate::recovery::incoming_index_author::<T>(request)?;
         request.validate()?;
+        let digest = request
+            .as_outgoing()
+            .map(|(outgoing, _)| Self::registration_digest(outgoing, hash, can_resubmit))
+            .transpose()?;
         request.prepare()?;
+        if let Some(digest) = digest {
+            if request
+                .as_outgoing()
+                .is_some_and(|(outgoing, _)| outgoing.requires_val_master_domain())
+            {
+                Self::commit_val_master_epoch(hash)?;
+            }
+            OutgoingSigningDigests::<T>::insert(net_id, hash, digest);
+        }
+        if let Some(previous_author) = displaced_author {
+            Self::remove_request_from_queue(net_id, &hash);
+            if previous_author != index_author {
+                AccountRequests::<T>::mutate(previous_author, |rows| {
+                    rows.retain(|row| *row != (net_id, hash))
+                });
+            }
+        }
         Self::clear_request_signatures(net_id, &hash);
         Self::record_account_request(&index_author, net_id, hash);
         Requests::<T>::insert(net_id, &hash, request);
@@ -2467,11 +2869,13 @@ impl<T: Config> Pallet<T> {
             crate::recovery::inbound_allowed::<T>(),
             Error::<T>::RecoveryHalted
         );
-        let replay_key = incoming_request
+        let incoming = incoming_request
             .as_incoming()
             .ok_or(Error::<T>::ExpectedIncomingRequest)?
-            .0
-            .hash();
+            .0;
+        let replay_key = incoming.replay_key();
+        Self::ensure_registration_replay_slot(incoming, replay_key)?;
+        incoming.ensure_control_binding()?;
         let incoming_request_hash = incoming_request.hash();
         let request_author = crate::recovery::incoming_index_author::<T>(incoming_request)?;
         ensure!(
@@ -2571,9 +2975,10 @@ impl<T: Config> Pallet<T> {
         // A policy/resolver failure is not a failed external transfer. Reject it
         // before finalize's ordinary cancellation fallback can alter reserves,
         // request statuses or queue/replay bookkeeping.
-        if let IncomingRequest::Transfer(transfer) = request {
+        if let Some(transfer) = request.as_transfer() {
             crate::recovery::ordinary_account::<T>(&transfer.to)?;
         }
+        request.ensure_control_binding()?;
         let error_opt = request.finalize().err();
         if let Some(e) = error_opt {
             // Recovery's outer transaction owns rollback. The ordinary cancellation
@@ -2791,26 +3196,135 @@ impl<T: Config> Pallet<T> {
         Ok(())
     }
 
+    /// Old runtimes consumed the raw transaction for a single leg. An existing
+    /// incoming row identifies that leg even if the retained public load was
+    /// for a different action in the same Ethereum transaction.
+    fn consumed_raw_peer_leg(
+        network: T::NetworkId,
+        tx: H256,
+        kind: IncomingTransactionRequestKind,
+    ) -> bool {
+        let Ok(registered) = LoadToIncomingRequestHash::<T>::try_get(network, tx) else {
+            // Older failed canonical imports may have only a retained Sidechain
+            // load. A failed public Thischain hint never authenticated this leg.
+            return matches!(
+                RequestStatuses::<T>::get(network, tx),
+                Some(RequestStatus::Failed(_))
+            ) && matches!(Requests::<T>::get(network, tx), Some(OffchainRequest::LoadIncoming(
+                    LoadIncomingRequest::PeerChange(load, _) | LoadIncomingRequest::Transaction(load)))
+                    if load.network_id == network && load.hash == tx && load.kind == kind
+                       && matches!(load.timepoint.height, bridge_multisig::MultiChainHeight::Sidechain(_)));
+        };
+        if let Some(OffchainRequest::Incoming(incoming, stored)) =
+            Requests::<T>::get(network, registered)
+        {
+            return stored != registered
+                || incoming.network_id() != network
+                || incoming.hash() != tx
+                || incoming.peer_change_kind() == Some(kind);
+        }
+        // Failed preparation can leave a replay link without an incoming row.
+        // Attribute it by the retained load; an unidentifiable link stays closed.
+        match Requests::<T>::get(network, tx) {
+            Some(OffchainRequest::LoadIncoming(
+                LoadIncomingRequest::PeerChange(load, _) | LoadIncomingRequest::Transaction(load),
+            )) if load.network_id == network && load.hash == tx => load.kind == kind,
+            Some(OffchainRequest::LoadIncoming(LoadIncomingRequest::DepositLog(
+                load,
+                position,
+            ))) if load.network_id == network
+                && load.hash == tx
+                && load.kind == IncomingTransactionRequestKind::Transfer
+                && matches!(
+                    load.timepoint.height,
+                    bridge_multisig::MultiChainHeight::Sidechain(_)
+                )
+                && position.index == position.first
+                && DepositFirstLog::<T>::get(network, tx) == Some(position.first)
+                && !Self::has_pre_index_incoming(network, tx)
+                && !Requests::<T>::contains_key(network, registered) =>
+            {
+                // A failed first deposit retains its canonical load, replay link
+                // and the same failure on both keys. Only this authenticated
+                // deposit owns the raw slot. Each governed leg keeps its own key.
+                !matches!(RequestStatuses::<T>::get(network, registered),
+                    Some(failed @ RequestStatus::Failed(_))
+                        if RequestStatuses::<T>::get(network, tx).as_ref() == Some(&failed))
+            }
+            _ => true,
+        }
+    }
+
+    /// Resolve the replay key, original load and authorized operation together.
+    /// A registered raw leg keeps the author and timepoint to which peers agreed.
+    fn peer_change_load_with_key(
+        network: T::NetworkId,
+        tx: H256,
+        kind: IncomingTransactionRequestKind,
+    ) -> Option<(H256, LoadIncomingTransactionRequest<T>, H256)> {
+        if !Self::consumed_raw_peer_leg(network, tx, kind) {
+            let scoped = LoadIncomingRequest::<T>::peer_receipt_key(tx, kind);
+            if let Some(OffchainRequest::LoadIncoming(LoadIncomingRequest::GovernedPeerChange(
+                load,
+                bound,
+            ))) = Requests::<T>::get(network, scoped)
+            {
+                if load.hash == tx && load.kind == kind && load.network_id == network {
+                    return Some((scoped, load, bound));
+                }
+            }
+        }
+        match Requests::<T>::get(network, tx)? {
+            OffchainRequest::LoadIncoming(LoadIncomingRequest::PeerChange(load, bound))
+                if load.hash == tx && load.kind == kind && load.network_id == network =>
+            {
+                // A failed canonical raw load predating the replay index cannot
+                // become a fresh incoming through the legacy registration path.
+                if matches!(
+                    load.timepoint.height,
+                    bridge_multisig::MultiChainHeight::Sidechain(_)
+                ) && matches!(
+                    RequestStatuses::<T>::get(network, tx),
+                    Some(RequestStatus::Failed(_))
+                ) && !LoadToIncomingRequestHash::<T>::contains_key(network, tx)
+                {
+                    return None;
+                }
+                Some((tx, load, bound))
+            }
+            _ => None,
+        }
+    }
+
+    fn peer_change_load(
+        network: T::NetworkId,
+        tx: H256,
+        kind: IncomingTransactionRequestKind,
+    ) -> Option<(LoadIncomingTransactionRequest<T>, H256)> {
+        Self::peer_change_load_with_key(network, tx, kind)
+            .map(|(_, load, operation)| (load, operation))
+    }
+
     /// A public load is only a hint: its author, kind and native timepoint do not
     /// authenticate the sidechain transaction. Canonical peer imports may replace
     /// it until an incoming attempt consumes the external replay identity.
     fn unconsumed_public_transaction_load(network: T::NetworkId, hash: H256) -> bool {
         !crate::recovery::recovery_in_progress()
+            && !Self::has_pre_index_incoming(network, hash)
             && !LoadToIncomingRequestHash::<T>::contains_key(network, hash)
             && matches!(
                 RequestStatuses::<T>::get(network, hash),
                 Some(RequestStatus::Pending | RequestStatus::Failed(_))
             )
             && matches!(Requests::<T>::get(network, hash),
-                Some(OffchainRequest::LoadIncoming(LoadIncomingRequest::Transaction(load)))
-                if load.network_id == network && load.hash == hash
-                    && matches!(load.timepoint.height, bridge_multisig::MultiChainHeight::Thischain(_)))
+                Some(OffchainRequest::LoadIncoming(load))
+                if !matches!(&load, LoadIncomingRequest::Meta(..)) && load.network_id() == network && load.hash() == hash
+                    && matches!(load.timepoint().height, bridge_multisig::MultiChainHeight::Thischain(_)))
     }
 
     fn should_import_sidechain_transaction(network: T::NetworkId, hash: H256) -> bool {
-        !LoadToIncomingRequestHash::<T>::contains_key(network, hash)
-            && (RequestStatuses::<T>::get(network, hash).is_none()
-                || Self::unconsumed_public_transaction_load(network, hash))
+        Self::deposit_key_available(network, hash)
+            && !DepositFirstLog::<T>::contains_key(network, hash)
     }
 
     /// The same exact admission is used by protocol validation and dispatch.
@@ -2846,8 +3360,10 @@ impl<T: Config> Pallet<T> {
         crate::recovery::ensure_request_active::<T>(&OffchainRequest::LoadIncoming(
             load_incoming_request.clone(),
         ))?;
+        Self::validate_deposit_import(&load_incoming_request, &incoming_request_result)?;
         if let Ok(incoming) = &incoming_request_result {
             crate::recovery::ensure_incoming_active::<T>(incoming)?;
+            incoming.ensure_control_binding()?;
         }
         ensure!(
             crate::recovery::inbound_allowed::<T>(),
@@ -2857,7 +3373,11 @@ impl<T: Config> Pallet<T> {
         // can be registered. Its kind alone does not establish the type of the
         // authenticated incoming result, and policy failure must not enter the
         // ordinary abort/cancellation fallback after partial bookkeeping.
-        if let Ok(IncomingRequest::Transfer(transfer)) = &incoming_request_result {
+        if let Some(transfer) = incoming_request_result
+            .as_ref()
+            .ok()
+            .and_then(IncomingRequest::as_transfer)
+        {
             crate::recovery::ordinary_account::<T>(&transfer.author)?;
             crate::recovery::ordinary_account::<T>(&transfer.to)?;
         }
@@ -2866,8 +3386,14 @@ impl<T: Config> Pallet<T> {
             load_incoming_request.timepoint().height,
             bridge_multisig::MultiChainHeight::Sidechain(_)
         );
+        let deposit_position = match &load_incoming_request {
+            LoadIncomingRequest::DepositLog(load, pos)
+            | LoadIncomingRequest::LegacyDepositLog(load, pos, _) => Some((load.hash, pos.first)),
+            _ => None,
+        };
         let retained_load = Self::retained_recovery_load(&load_incoming_request)?
-            || (Self::unconsumed_public_transaction_load(net_id, replay_key)
+            || (deposit_position.is_none()
+                && Self::unconsumed_public_transaction_load(net_id, replay_key)
                 && RequestStatuses::<T>::get(net_id, replay_key) == Some(RequestStatus::Pending));
         let load_incoming = OffchainRequest::LoadIncoming(load_incoming_request);
         // A checkpoint may already contain the load half of this exact receipt.
@@ -2876,6 +3402,9 @@ impl<T: Config> Pallet<T> {
         // change its author/timepoint, or bypass a consumed replay identity.
         if !retained_load {
             Self::add_request(&load_incoming)?;
+        }
+        if let Some((tx, first)) = deposit_position {
+            DepositFirstLog::<T>::insert(net_id, tx, first);
         }
         match incoming_request_result {
             Ok(incoming_request) => {
@@ -2888,7 +3417,7 @@ impl<T: Config> Pallet<T> {
                     )?;
                     return Ok(());
                 }
-                if replay_key != incoming_request.hash() {
+                if replay_key != incoming_request.replay_key() {
                     Self::inner_abort_request(
                         &load_incoming,
                         replay_key,
@@ -2949,16 +3478,17 @@ impl<T: Config> Pallet<T> {
     fn retryable_outgoing_request(
         net_id: T::NetworkId,
         hash: H256,
-    ) -> Result<(OutgoingRequest<T>, RequestStatus), DispatchError> {
+    ) -> Result<(OutgoingRequest<T>, RequestStatus), Error<T>> {
         ensure!(
             !crate::recovery::recovery_in_progress(),
             Error::<T>::RecoveryHalted
         );
-        crate::recovery::ensure_outgoing_active::<T>(net_id, hash)?;
-        let request = Requests::<T>::get(net_id, hash)
-            .and_then(|x| x.into_outgoing().map(|x| x.0))
+        Self::ensure_val_approval_or_settlement(net_id, hash)?;
+        let (request, stored_hash) = Requests::<T>::get(net_id, hash)
+            .and_then(|entry| entry.into_outgoing())
             .ok_or(Error::<T>::UnknownRequest)?;
         ensure!(request.network_id() == net_id, Error::<T>::UnknownNetwork);
+        ensure!(stored_hash == hash, Error::<T>::UnknownRequest);
         let current_status =
             RequestStatuses::<T>::get(net_id, &hash).ok_or(Error::<T>::UnknownRequest)?;
         // Ready signatures are the retained Ethereum settlement evidence. Do not
@@ -2974,6 +3504,121 @@ impl<T: Config> Pallet<T> {
         Ok((request, current_status))
     }
 
+    /// Shared by the OCW before signing and by approval admission and dispatch.
+    /// A stored quorum can still settle through `finalize_approved_request`.
+    pub(crate) fn new_outgoing_approval_target(
+        network: T::NetworkId,
+        hash: H256,
+    ) -> Result<(OutgoingRequest<T>, RequestStatus), Error<T>> {
+        let (request, status) = Self::retryable_outgoing_request(network, hash)?;
+        Self::ensure_new_approval_allowed(&request, hash)?;
+        Ok((request, status))
+    }
+
+    fn ensure_new_approval_allowed(
+        request: &OutgoingRequest<T>,
+        hash: H256,
+    ) -> Result<(), Error<T>> {
+        let network = request.network_id();
+        request.ensure_signing_domain()?;
+        let master_epoch = if request.requires_val_master_domain() {
+            request.ensure_val_master_actors()?;
+            Some(Self::ensure_val_master_epoch(hash)?)
+        } else {
+            None
+        };
+        let bridge_status = BridgeStatuses::<T>::get(network).ok_or(Error::<T>::UnknownNetwork)?;
+        ensure!(
+            bridge_status != BridgeStatus::Migrating || request.is_allowed_during_migration(),
+            Error::<T>::ContractIsInMigrationStage
+        );
+        let restored_primary = master_epoch.is_some()
+            && request.peer_change().is_some()
+            && PendingPeerOperation::<T>::get(network, false)
+                .is_some_and(|(primary, _, _)| ValPeerApplied::<T>::contains_key(primary));
+        if !restored_primary {
+            request
+                .validate_payload()
+                .map_err(|_| Error::<T>::RequestIsNotReady)?;
+        }
+        if let Some((account, address, added, compat)) = request.peer_change() {
+            if let Some(epoch) = master_epoch {
+                let (paired, other_address, other_added) =
+                    PendingPeerOperation::<T>::get(network, !compat)
+                        .ok_or(Error::<T>::WrongPendingPeer)?;
+                ensure!(
+                    paired != hash && other_address == address && other_added == added,
+                    Error::<T>::WrongPendingPeer
+                );
+                ensure!(
+                    ValMasterRequestEpoch::<T>::get(paired) == Some(epoch),
+                    Error::<T>::WeakLegacySigningDisabled
+                );
+                let status = RequestStatuses::<T>::get(network, paired)
+                    .ok_or(Error::<T>::RequestIsNotReady)?;
+                if added == compat {
+                    // Addition commits primary first; removal commits the compat leg first.
+                    ensure!(
+                        matches!(status, RequestStatus::ApprovalsReady | RequestStatus::Done),
+                        Error::<T>::RequestIsNotReady
+                    );
+                } else {
+                    ensure!(
+                        matches!(
+                            status,
+                            RequestStatus::Pending
+                                | RequestStatus::ApprovalsReady
+                                | RequestStatus::Done
+                        ),
+                        Error::<T>::RequestIsNotReady
+                    );
+                }
+                if restored_primary {
+                    Self::val_rotation_local_state(account, address, added, true)?;
+                } else {
+                    Self::ensure_val_rotation_mapping(network, account, address, !added || compat)?;
+                }
+            }
+            ensure!(
+                PendingPeer::<T>::get(network).as_ref() == Some(account)
+                    && PendingPeerOperation::<T>::get(network, compat)
+                        == Some((hash, address, added)),
+                Error::<T>::WrongPendingPeer
+            );
+        }
+        if let OutgoingRequest::Migrate(migration) = request {
+            migration.ensure_reserved(hash)?;
+        }
+        if let OutgoingRequest::Transfer(transfer) = request {
+            use orml_traits::MultiReservableCurrency;
+            let bridge = Self::bridge_account(network).ok_or(Error::<T>::UnknownNetwork)?;
+            let reserved =
+                <T as assets::Config>::Currency::reserved_balance(transfer.asset_id, &bridge);
+            ensure!(
+                reserved >= transfer.amount
+                    || (request.requires_val_master_domain()
+                        && ReauthorizedValWithdrawals::<T>::get(hash)
+                            .is_some_and(|r| r.locally_finalized)),
+                Error::<T>::FailedToUnreserve
+            );
+        }
+        ensure!(!request.should_be_skipped(), Error::<T>::RequestIsNotReady);
+        Ok(())
+    }
+
+    pub(crate) fn committed_approval_message(
+        network: T::NetworkId,
+        hash: H256,
+        raw: &[u8],
+    ) -> Result<secp256k1::Message, Error<T>> {
+        let prepared = common::eth::prepare_message(raw);
+        ensure!(
+            OutgoingSigningDigests::<T>::get(network, hash) == Some(prepared.serialize()),
+            Error::<T>::RequestIsNotReady
+        );
+        Ok(prepared)
+    }
+
     /// The checks `finalize_approved_request` makes before ABI encoding or
     /// signature recovery. Pool validation requires them for this public call.
     fn finalizable_outgoing_request(
@@ -2981,6 +3626,12 @@ impl<T: Config> Pallet<T> {
         hash: H256,
     ) -> Result<OutgoingRequest<T>, DispatchError> {
         let (request, _) = Self::retryable_outgoing_request(net_id, hash)?;
+        if request.requires_val_master_domain()
+            && OutgoingSigningDigests::<T>::contains_key(net_id, hash)
+        {
+            request.ensure_val_master_actors()?;
+            Self::ensure_val_master_epoch(hash)?;
+        }
         ensure!(!request.should_be_skipped(), Error::<T>::RequestIsNotReady);
         Ok(request)
     }
@@ -3013,6 +3664,8 @@ impl<T: Config> Pallet<T> {
             .saturating_mul(2)
             .saturating_add(Self::approval_metadata_read_weight())
             .saturating_add(Self::approval_message_weight(message_byte_bound))
+            // A retained migration must still own its destination reservation.
+            .saturating_add(Self::approval_metadata_read_weight())
     }
 
     /// Failure before ABI encoding or signature recovery: not a peer, recovery
@@ -3025,13 +3678,15 @@ impl<T: Config> Pallet<T> {
         net_id: T::NetworkId,
         hash: H256,
         error: DispatchError,
+        eligibility_weight: Weight,
     ) -> DispatchErrorWithPostInfo {
         let stored = sp_io::storage::read(&Requests::<T>::hashed_key_for(net_id, hash), &mut [], 0)
             .map_or(0, u64::from);
         DispatchErrorWithPostInfo {
-            post_info: Some(Self::approval_pre_signature_weight(
-                stored.saturating_mul(2),
-            ))
+            post_info: Some(
+                Self::approval_pre_signature_weight(stored.saturating_mul(2))
+                    .saturating_add(eligibility_weight),
+            )
             .into(),
             error,
         }
@@ -3046,12 +3701,8 @@ impl<T: Config> Pallet<T> {
         net_id: T::NetworkId,
     ) -> Result<(Weight, u32, u64), DispatchError> {
         let request_encoded = request.to_eth_abi(hash)?;
-        if !Self::verify_message(
-            request_encoded.as_raw(),
-            &signature_params,
-            &ocw_public,
-            &author,
-        ) {
+        let prepared = Self::committed_approval_message(net_id, hash, request_encoded.as_raw())?;
+        if !Self::verify_prepared_approval(&prepared, &signature_params, &ocw_public, &author) {
             // TODO: punish the peer.
             return Err(Error::<T>::InvalidSignature.into());
         }
@@ -3064,9 +3715,6 @@ impl<T: Config> Pallet<T> {
         let (mut approvals, mut approvers, recoveries) =
             Self::current_request_approvals(net_id, hash, request_encoded.as_raw())?;
         let may_finalize = Self::outgoing_finalization_retryable(&current_status);
-        if may_finalize && request.should_be_skipped() {
-            return Err(Error::<T>::RequestIsNotReady.into());
-        }
         if approvers.contains(&author) {
             // Existing peers can trigger the recheck without collecting a new
             // signature after the threshold drops. Other duplicates stay invalid.
@@ -3122,6 +3770,15 @@ impl<T: Config> Pallet<T> {
                     .saturating_mul(2),
             )
             .saturating_add(Self::approval_metadata_read_weight())
+            .saturating_add(Self::approval_payload_checks_weight())
+    }
+
+    /// Recheck current metadata, registry, bridge stage and escrow before every
+    /// fresh signature. The transfer path has the largest set of storage reads.
+    fn approval_payload_checks_weight() -> Weight {
+        T::DbWeight::get()
+            .reads(24)
+            .saturating_add(Weight::from_parts(0, 24 * 4096))
     }
 
     /// Outgoing payloads are content-hashed and retained unchanged. Read only
@@ -3151,12 +3808,11 @@ impl<T: Config> Pallet<T> {
     }
 
     fn approval_metadata_read_weight() -> Weight {
-        // The host still reads the storage value even though Wasm receives one
-        // byte. Message-byte allowances cover its length; retain trie overhead
-        // and a database read in actual weight as well as the declaration.
+        // Include the bounded request length read and the worst-case governed
+        // peer approval: both generation bindings, pairing and domain snapshots.
         T::DbWeight::get()
-            .reads(1)
-            .saturating_add(Weight::from_parts(0, 4096))
+            .reads(30)
+            .saturating_add(Weight::from_parts(0, 30 * 4096))
     }
 
     // Two compiled-Wasm runs, each with five component levels and 20 repeats.
@@ -3193,6 +3849,7 @@ impl<T: Config> Pallet<T> {
             .saturating_add(bridge_multisig::Pallet::<T>::protocol_validation_weight())
             .saturating_add(Self::approval_reconciliation_weight_for(recoveries).saturating_mul(3))
             .saturating_add(Self::approval_metadata_read_weight().saturating_mul(3))
+            .saturating_add(Self::approval_payload_checks_weight().saturating_mul(3))
             // Each pass hashes the new caller's signature and the retained
             // approval batch. Use the real byte count without truncation.
             .saturating_add(Self::approval_message_weight(message_bytes).saturating_mul(6))
@@ -3210,7 +3867,24 @@ impl<T: Config> Pallet<T> {
         network: T::NetworkId,
         hash: H256,
     ) -> DispatchResult {
-        if request.as_outgoing().is_some() {
+        // Once a transfer is queued, its Ethereum signature may have escaped
+        // through the pool or an orphaned block before approval storage changed.
+        ensure!(
+            !matches!(
+                request,
+                OffchainRequest::Outgoing(OutgoingRequest::Transfer(_), _)
+            ),
+            Error::<T>::PublicApprovalsRequireSettlement
+        );
+        if let Some((outgoing, _)) = request.as_outgoing() {
+            ensure!(
+                !(outgoing.peer_change().is_some()
+                    && network == T::GetEthNetworkId::get()
+                    && (ValMasterRequestEpoch::<T>::contains_key(hash)
+                        || LegacyValRotationPair::<T>::get()
+                            .is_some_and(|(primary, compat)| primary == hash || compat == hash))),
+                Error::<T>::PublicApprovalsRequireSettlement
+            );
             // A historical or pending-peer threshold may differ from today's
             // local threshold. Any published signature requires settlement proof.
             ensure!(
@@ -3248,6 +3922,12 @@ impl<T: Config> Pallet<T> {
         // The signed payload is identical for every peer. Hash it once, so a
         // migration's token-list length does not multiply each curve recovery.
         let prepared = common::eth::prepare_message(message);
+        if let Some(committed) = OutgoingSigningDigests::<T>::get(network, hash) {
+            ensure!(
+                committed == prepared.serialize(),
+                Error::<T>::RequestIsNotReady
+            );
+        }
         for signature in stored_signatures {
             let Some(signature) = signature.canonical_recovery_id() else {
                 continue;
@@ -3278,8 +3958,21 @@ impl<T: Config> Pallet<T> {
             !peers.is_empty() && peers.len() <= MAX_PEERS,
             Error::<T>::NotEnoughPeers
         );
-        let required = majority(peers.len())
-            + usize::from(Self::is_additional_signature_needed(network, request));
+        let reapplied_removal = request.requires_val_master_domain()
+            && request.peer_change().is_some_and(|(who, _, added, _)| {
+                !added
+                    && !peers.contains(who)
+                    && PendingPeerOperation::<T>::get(network, false)
+                        .is_some_and(|(primary, _, _)| ValPeerApplied::<T>::contains_key(primary))
+            });
+        let required = if reapplied_removal {
+            // The native roster already removed this member. Cover both pre- and
+            // post-removal Ethereum thresholds with the remaining eligible peers.
+            majority(peers.len() + 1)
+        } else {
+            majority(peers.len())
+                + usize::from(Self::is_additional_signature_needed(network, request))
+        };
         Ok(approvers.intersection(&peers).count() >= required)
     }
 
@@ -3540,5 +4233,6 @@ impl<T: Config>
 
     fn transfer_weight() -> Weight {
         <T as Config>::WeightInfo::transfer_to_sidechain()
+            .saturating_add(Self::signing_commitment_weight(0))
     }
 }

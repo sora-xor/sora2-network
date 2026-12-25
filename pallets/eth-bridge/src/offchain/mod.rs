@@ -37,8 +37,7 @@ use crate::contract::{
 use crate::requests::{
     parse_hash_from_call, AssetKind, ChangePeersContract, IncomingChangePeersCompat,
     IncomingRequest, IncomingTransactionRequestKind, LoadIncomingMetaRequest,
-    LoadIncomingTransactionRequest, OffchainRequest, OutgoingAddPeerCompat,
-    OutgoingRemovePeerCompat, OutgoingRequest,
+    LoadIncomingTransactionRequest, OffchainRequest, OutgoingRequest,
 };
 use crate::types::{Log, Transaction, TransactionReceipt};
 use crate::util::Decoder;
@@ -72,9 +71,18 @@ use sp_std::fmt;
 use sp_std::fmt::Formatter;
 pub use transaction::*;
 
+mod deposits;
 mod handle;
 mod http;
+mod peer_receipt;
 mod transaction;
+pub(crate) mod val_mint_receipt;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct FinalizedHead<N> {
+    pub(crate) number: N,
+    pub(crate) hash: H256,
+}
 
 #[cfg(test)]
 #[path = "../tests/coverage_offchain.rs"]
@@ -159,7 +167,7 @@ pub(crate) fn stopped_by_guardian_halt() -> bool {
         reported.set(&stopped_by);
         match stopped_by {
             Some(halt) => frame_support::__private::log::warn!(
-                "SORA Nexus guardian halt #{} (block #{}) stopped the HASHI bridge workers. After review, DevOps must restart this node with --bridge-resume-after-observed-halt and the exact local digest printed by the node guardian observer.",
+                "SORA v2 guardian halt #{} (block #{}) stopped the HASHI bridge workers. After review, DevOps must restart this node with --bridge-resume-after-observed-halt and the exact local digest printed by the node guardian observer.",
                 halt.number,
                 halt.block,
             ),
@@ -197,13 +205,28 @@ pub mod crypto {
 }
 
 impl<T: Config> Pallet<T> {
+    /// All supported Hashi event arguments occupy one fixed ABI word. Reject
+    /// trailing data and noncanonical address or boolean padding.
+    fn decode_event(types: &[ParamType], data: &[u8]) -> Result<Decoder<T>, Error<T>> {
+        ensure!(
+            data.len() == types.len() * 32,
+            Error::<T>::EthAbiDecodingError
+        );
+        let tokens = ethabi::decode(types, data).map_err(|_| Error::<T>::EthAbiDecodingError)?;
+        ensure!(
+            ethabi::encode(&tokens) == data,
+            Error::<T>::EthAbiDecodingError
+        );
+        Ok(Decoder::<T>::new(tokens))
+    }
+
     fn parse_deposit_event(
         log: &Log,
     ) -> Result<
         DepositEvent<EthAddress, <T as frame_system::pallet::Config>::AccountId, U256>,
         Error<T>,
     > {
-        if log.removed.unwrap_or(true) {
+        if log.removed.unwrap_or(true) || log.is_removed() {
             return Err(Error::<T>::EthLogWasRemoved);
         }
         let types = [
@@ -212,9 +235,7 @@ impl<T: Config> Pallet<T> {
             ParamType::Address,
             ParamType::FixedBytes(32),
         ];
-        let decoded =
-            ethabi::decode(&types, &log.data.0).map_err(|_| Error::<T>::EthAbiDecodingError)?;
-        let mut decoder = Decoder::<T>::new(decoded);
+        let mut decoder = Self::decode_event(&types, &log.data.0)?;
         let sidechain_asset = decoder.next_h256()?;
         let token = decoder.next_address()?;
         let amount = decoder.next_amount()?;
@@ -276,86 +297,116 @@ impl<T: Config> Pallet<T> {
         ContractEvent<EthAddress, <T as frame_system::pallet::Config>::AccountId, U256>,
         Error<T>,
     > {
+        let mut last_error = Error::<T>::UnknownEvent;
         for log in logs {
             // Check address to be sure what it came from our contract
             if Self::ensure_known_contract(log.address.0.into(), network_id).is_err() {
                 continue;
             }
-            if log.removed.unwrap_or(true) {
+            if log.removed.unwrap_or(true) || log.is_removed() {
                 continue;
             }
-            let topic = match log.topics.get(0) {
-                Some(x) => &x.0,
-                None => continue,
+            let [topic] = log.topics.as_slice() else {
+                continue;
             };
-            let is_val_master_log = network_id == T::GetEthNetworkId::get()
-                && log.address.0 == Self::val_master_contract_address().0;
-            match *topic {
-                topic
-                    if topic == DEPOSIT_TOPIC.0
-                        && (kind == IncomingTransactionRequestKind::Transfer
-                            || kind == IncomingTransactionRequestKind::TransferXOR) =>
-                {
-                    let event = Self::parse_deposit_event_from_known_contract(network_id, log)?;
-                    return Ok(ContractEvent::Deposit(event));
-                }
-                _ if is_val_master_log => continue,
-                // ChangePeers(address,bool)
-                topic
-                    if topic
-                        == hex!(
-                            "a9fac23eb012e72fbd1f453498e7069c380385436763ee2c1c057b170d88d9f9"
-                        )
-                        && (kind == IncomingTransactionRequestKind::AddPeer
-                            || kind == IncomingTransactionRequestKind::RemovePeer) =>
-                {
-                    let types = [ParamType::Address, ParamType::Bool];
-                    let decoded = ethabi::decode(&types, &log.data.0)
-                        .map_err(|_| Error::<T>::EthAbiDecodingError)?;
-                    let mut decoder = Decoder::<T>::new(decoded);
-                    let removed = decoder.next_bool()?;
-                    let peer_address = decoder.next_address()?;
-                    return Ok(ContractEvent::ChangePeers(H160(peer_address.0), removed));
-                }
-                topic
-                    if topic
-                        == hex!(
-                            "5389de9593f75e6515eefa796bd2d3324759f441f2c9b2dcda0efb25190378ff"
-                        )
-                        && kind == IncomingTransactionRequestKind::PrepareForMigration =>
-                {
-                    return Ok(ContractEvent::PreparedForMigration);
-                }
-                topic
-                    if topic
-                        == hex!(
-                            "a2e7361c23d7820040603b83c0cd3f494d377bac69736377d75bb56c651a5098"
-                        )
-                        && kind == IncomingTransactionRequestKind::Migrate =>
-                {
-                    let types = [ParamType::Address];
-                    let decoded = ethabi::decode(&types, &log.data.0)
-                        .map_err(|_| Error::<T>::EthAbiDecodingError)?;
-                    let mut decoder = Decoder::<T>::new(decoded);
-                    let account_id = decoder.next_address()?;
-                    return Ok(ContractEvent::Migrated(account_id));
-                }
-                _ => (),
+            match Self::decode_main_event(network_id, kind, log, &topic.0) {
+                Ok(Some(event)) => return Ok(event),
+                Ok(None) => (),
+                Err(error) => last_error = error,
             }
         }
-        Err(Error::<T>::UnknownEvent.into())
+        Err(last_error)
+    }
+
+    fn decode_main_event(
+        network_id: T::NetworkId,
+        kind: IncomingTransactionRequestKind,
+        log: &Log,
+        topic: &[u8; 32],
+    ) -> Result<Option<ContractEvent<EthAddress, T::AccountId, U256>>, Error<T>> {
+        let is_val_master_log = network_id == T::GetEthNetworkId::get()
+            && log.address.0 == Self::val_master_contract_address().0;
+        match *topic {
+            topic
+                if topic == DEPOSIT_TOPIC.0
+                    && (kind == IncomingTransactionRequestKind::Transfer
+                        || kind == IncomingTransactionRequestKind::TransferXOR) =>
+            {
+                let event = Self::parse_deposit_event_from_known_contract(network_id, log)?;
+                return Ok(Some(ContractEvent::Deposit(event)));
+            }
+            _ if is_val_master_log => (),
+            // ChangePeers(address,bool)
+            topic
+                if topic
+                    == hex!("a9fac23eb012e72fbd1f453498e7069c380385436763ee2c1c057b170d88d9f9")
+                    && (kind == IncomingTransactionRequestKind::AddPeer
+                        || kind == IncomingTransactionRequestKind::RemovePeer) =>
+            {
+                let types = [ParamType::Address, ParamType::Bool];
+                let mut decoder = Self::decode_event(&types, &log.data.0)?;
+                let removed = decoder.next_bool()?;
+                let peer_address = decoder.next_address()?;
+                if removed != (kind == IncomingTransactionRequestKind::RemovePeer) {
+                    return Ok(None);
+                }
+                return Ok(Some(ContractEvent::ChangePeers(
+                    H160(peer_address.0),
+                    removed,
+                )));
+            }
+            topic
+                if topic
+                    == hex!("5389de9593f75e6515eefa796bd2d3324759f441f2c9b2dcda0efb25190378ff")
+                    && kind == IncomingTransactionRequestKind::PrepareForMigration =>
+            {
+                ensure!(log.data.0.is_empty(), Error::<T>::EthAbiDecodingError);
+                return Ok(Some(ContractEvent::PreparedForMigration));
+            }
+            topic
+                if topic
+                    == hex!("a2e7361c23d7820040603b83c0cd3f494d377bac69736377d75bb56c651a5098")
+                    && kind == IncomingTransactionRequestKind::Migrate =>
+            {
+                let types = [ParamType::Address];
+                let mut decoder = Self::decode_event(&types, &log.data.0)?;
+                let account_id = decoder.next_address()?;
+                return Ok(Some(ContractEvent::Migrated(account_id)));
+            }
+            _ => (),
+        }
+        Ok(None)
     }
 
     /// Verifies the message signed by a peer. Also, compares the given `AccountId` with the given
     /// public key.
+    #[cfg(test)]
     pub(crate) fn verify_message(
         msg: &[u8],
         signature: &SignatureParams,
         ecdsa_public_key: &ecdsa::Public,
         author: &<T as frame_system::pallet::Config>::AccountId,
     ) -> bool {
-        let message = eth::prepare_message(msg);
-        let Some(recovered) = Self::recover_prepared_message_signer(&message, signature) else {
+        Self::verify_prepared_approval(
+            &eth::prepare_message(msg),
+            signature,
+            ecdsa_public_key,
+            author,
+        )
+    }
+
+    pub(crate) fn verify_prepared_approval(
+        message: &secp256k1::Message,
+        signature: &SignatureParams,
+        ecdsa_public_key: &ecdsa::Public,
+        author: &<T as frame_system::pallet::Config>::AccountId,
+    ) -> bool {
+        // New approvals must use the unique low-S representation. The
+        // historical recovery path still verifies already published proofs.
+        if !signature.has_low_s() {
+            return false;
+        }
+        let Some(recovered) = Self::recover_prepared_message_signer(message, signature) else {
             return false;
         };
         let signer_account = MultiSigner::Ecdsa(recovered.clone()).into_account();
@@ -491,19 +542,42 @@ impl<T: Config> Pallet<T> {
         }
     }
 
-    /// Tries to parse a method call on one of old Sora contracts (XOR and VAL).
-    ///
-    /// Since the XOR and VAL contracts don't have the same interface and events that the modern
-    /// bridge contract have, and since they can't be changed we have to provide a special parsing
-    /// flow for some of the methods that we might use.
-    pub fn parse_old_incoming_request_method_call(
-        incoming_request: LoadIncomingTransactionRequest<T>,
-        tx: Transaction,
-    ) -> Result<IncomingRequest<T>, Error<T>> {
-        let (fun, arg_pos, tail, added) = if let Some(tail) = tx
-            .input
-            .0
-            .strip_prefix(&*ADD_PEER_BY_PEER_ID.get_or_init(init_add_peer_by_peer_fn))
+    pub(crate) fn verify_val_peer_event(
+        logs: &[Log],
+        master: H160,
+        added: bool,
+        peer: H160,
+        operation: H256,
+    ) -> Result<&Log, Error<T>> {
+        let topic = sp_io::hashing::keccak_256(b"MasterPeerChange(address,bool,bytes32)");
+        let mut matches = logs.iter().filter(|log| {
+            log.address.0 == master.0
+                && log.topics.first().is_some_and(|t| t.0 == topic)
+                && log.data.0.get(32..64) == Some(operation.as_bytes())
+        });
+        let log = matches.next().ok_or(Error::<T>::UnknownEvent)?;
+        ensure!(
+            matches.next().is_none()
+                && log.topics.len() == 2
+                && !log.is_removed()
+                && log.log_index.is_some(),
+            Error::<T>::InvalidFunctionInput
+        );
+        ensure!(
+            log.topics[1].0[..12] == [0u8; 12] && log.topics[1].0[12..] == peer.0,
+            Error::<T>::WrongPendingPeer
+        );
+        let expected = ethabi::encode(&[
+            ethabi::Token::Bool(!added),
+            ethabi::Token::FixedBytes(operation.0.to_vec()),
+        ]);
+        ensure!(log.data.0 == expected, Error::<T>::WrongPendingPeer);
+        Ok(log)
+    }
+
+    fn peer_method(input: &[u8]) -> Result<(bool, H160, H256), Error<T>> {
+        let (fun, arg_pos, tail, added) = if let Some(tail) =
+            input.strip_prefix(&*ADD_PEER_BY_PEER_ID.get_or_init(init_add_peer_by_peer_fn))
         {
             (
                 &ADD_PEER_BY_PEER_FN,
@@ -511,10 +585,8 @@ impl<T: Config> Pallet<T> {
                 tail,
                 true,
             )
-        } else if let Some(tail) = tx
-            .input
-            .0
-            .strip_prefix(&*REMOVE_PEER_BY_PEER_ID.get_or_init(init_remove_peer_by_peer_fn))
+        } else if let Some(tail) =
+            input.strip_prefix(&*REMOVE_PEER_BY_PEER_ID.get_or_init(init_remove_peer_by_peer_fn))
         {
             (
                 &REMOVE_PEER_BY_PEER_FN,
@@ -529,115 +601,74 @@ impl<T: Config> Pallet<T> {
         let tokens = (*fun.get().ok_or(Error::<T>::UnknownMethodId)?)
             .decode_input(tail)
             .map_err(|_| Error::<T>::EthAbiDecodingError)?;
+        ensure!(
+            ethabi::encode(&tokens) == tail,
+            Error::<T>::InvalidFunctionInput
+        );
+        let argument_peer = tokens
+            .first()
+            .and_then(|token| token.clone().into_address())
+            .ok_or(Error::<T>::InvalidFunctionInput)?;
         let request_hash = parse_hash_from_call::<T>(tokens, arg_pos)?;
+        Ok((added, H160(argument_peer.0), request_hash))
+    }
+
+    /// Tries to parse a method call on one of old Sora contracts (XOR and VAL).
+    ///
+    /// Since the XOR and VAL contracts don't have the same interface and events that the modern
+    /// bridge contract have, and since they can't be changed we have to provide a special parsing
+    /// flow for some of the methods that we might use.
+    pub fn parse_old_incoming_request_method_call(
+        incoming_request: LoadIncomingTransactionRequest<T>,
+        tx: Transaction,
+    ) -> Result<IncomingRequest<T>, Error<T>> {
+        let (added, argument_peer, request_hash) = Self::peer_method(&tx.input.0)?;
+        ensure!(
+            incoming_request.network_id == T::GetEthNetworkId::get()
+                && incoming_request.kind
+                    == if added {
+                        IncomingTransactionRequestKind::AddPeerCompat
+                    } else {
+                        IncomingTransactionRequestKind::RemovePeerCompat
+                    },
+            Error::<T>::InvalidFunctionInput
+        );
         let author = incoming_request.author;
         let oc_request: OffchainRequest<T> =
             Requests::<T>::get(T::GetEthNetworkId::get(), request_hash)
                 .ok_or(Error::<T>::UnknownRequest)?;
-        match oc_request {
-            OffchainRequest::Outgoing(
-                OutgoingRequest::AddPeerCompat(OutgoingAddPeerCompat {
-                    peer_address,
-                    peer_account_id,
-                    ..
-                }),
-                _,
-            )
-            | OffchainRequest::Outgoing(
-                OutgoingRequest::RemovePeerCompat(OutgoingRemovePeerCompat {
-                    peer_address,
-                    peer_account_id,
-                    ..
-                }),
-                _,
-            ) => {
-                let contract = match tx.to {
-                    Some(x) if x.0 == Self::val_master_contract_address().0 => {
-                        ChangePeersContract::VAL
-                    }
-                    _ => fail!(Error::<T>::UnknownContractAddress),
-                };
-                let at_height = tx
-                    .block_number
-                    .ok_or(Error::<T>::EthTransactionIsPending)?
-                    .as_u64();
-                let request = IncomingRequest::ChangePeersCompat(IncomingChangePeersCompat {
-                    peer_account_id,
-                    peer_address,
-                    added,
-                    contract,
-                    author,
-                    tx_hash: incoming_request.hash,
-                    at_height,
-                    timepoint: incoming_request.timepoint,
-                    network_id: incoming_request.network_id,
-                });
-                Ok(request)
+        let (peer_address, peer_account_id) = match oc_request {
+            OffchainRequest::Outgoing(OutgoingRequest::AddPeerCompat(request), _) if added => {
+                (request.peer_address, request.peer_account_id)
+            }
+            OffchainRequest::Outgoing(OutgoingRequest::RemovePeerCompat(request), _) if !added => {
+                (request.peer_address, request.peer_account_id)
             }
             _ => fail!(Error::<T>::InvalidFunctionInput),
-        }
-    }
-
-    /// Validate receipt identity and the known bridge event before interpreting
-    /// its economic fields. Keep RPC inconsistency separate from deterministic
-    /// unsupported-asset or amount errors, so those cannot pin the log scanner.
-    fn attributed_deposit_log<'a>(
-        receipt: &'a TransactionReceipt,
-        load: &LoadIncomingTransactionRequest<T>,
-        observed_log: Option<&Log>,
-    ) -> Result<(&'a Log, u64), Error<T>> {
-        // Inconsistent/pending RPC responses must be retried, not turned into an
-        // abort or a failed import that permanently consumes the deposit hash.
-        let inconsistent = || Error::<T>::JsonDeserializationError;
-        ensure!(receipt.transaction_hash.0 == load.hash.0, inconsistent());
-        ensure!(receipt.status == Some(1u64.into()), inconsistent());
-        ensure!(!receipt.from.is_zero(), inconsistent());
-        let height = receipt.block_number.ok_or_else(inconsistent)?;
-        let block_hash = receipt.block_hash.ok_or_else(inconsistent)?;
-        let log = receipt
-            .logs
-            .iter()
-            .find(|log| {
-                log.topics.first().map(|topic| topic.0) == Some(DEPOSIT_TOPIC.0)
-                    && !log.removed.unwrap_or(true)
-                    && Self::ensure_known_contract(H160(log.address.0), load.network_id).is_ok()
-            })
-            .ok_or_else(inconsistent)?;
-        ensure!(
-            log.transaction_hash == Some(receipt.transaction_hash)
-                && log.block_number == Some(height)
-                && log.block_hash == Some(block_hash)
-                && log.transaction_index == Some(receipt.transaction_index),
-            inconsistent()
-        );
-        if let Some(observed) = observed_log {
-            ensure!(
-                observed.same_event(log) && !observed.removed.unwrap_or(true),
-                inconsistent()
-            );
-        }
-        Ok((log, height.as_u64()))
-    }
-
-    /// Reconstruct the deposit and its transaction signer from one internally
-    /// consistent RPC receipt. Peers still trust their Ethereum RPC for canonical
-    /// chain data; this is not a receipt proof or token-owner tracing through routers.
-    pub(crate) fn parse_attributed_transfer(
-        receipt: TransactionReceipt,
-        load: LoadIncomingTransactionRequest<T>,
-        observed_log: Option<&Log>,
-    ) -> Result<IncomingRequest<T>, Error<T>> {
-        let (log, height) = Self::attributed_deposit_log(&receipt, &load, observed_log)?;
-        let event = Self::parse_deposit_event_from_known_contract(load.network_id, log)?;
-        let mut request = IncomingRequest::<T>::try_from_contract_event(
-            ContractEvent::Deposit(event),
-            load,
-            height,
-        )?;
-        let IncomingRequest::Transfer(transfer) = &mut request else {
-            unreachable!("a deposit event always builds a transfer")
         };
-        transfer.from = H160(receipt.from.0);
+        ensure!(
+            peer_address.0 == argument_peer.0,
+            Error::<T>::InvalidFunctionInput
+        );
+        let contract = match tx.to {
+            Some(x) if x.0 == Self::val_master_contract_address().0 => ChangePeersContract::VAL,
+            _ => fail!(Error::<T>::UnknownContractAddress),
+        };
+        let at_height = tx
+            .block_number
+            .ok_or(Error::<T>::EthTransactionIsPending)?
+            .as_u64();
+        let request = IncomingRequest::ChangePeersCompat(IncomingChangePeersCompat {
+            peer_account_id,
+            peer_address,
+            added,
+            contract,
+            author,
+            tx_hash: incoming_request.hash,
+            at_height,
+            timepoint: incoming_request.timepoint,
+            network_id: incoming_request.network_id,
+        });
         Ok(request)
     }
 
@@ -645,10 +676,51 @@ impl<T: Config> Pallet<T> {
     ///
     /// The transaction should be approved and contain a known event from which the request
     /// is built.
-    fn parse_incoming_request(
+    pub(crate) fn parse_incoming_request(
         tx_receipt: TransactionReceipt,
         incoming_pre_request: LoadIncomingTransactionRequest<T>,
     ) -> Result<IncomingRequest<T>, Error<T>> {
+        let inconsistent = || Error::<T>::JsonDeserializationError;
+        ensure!(
+            tx_receipt.transaction_hash.0 == incoming_pre_request.hash.0,
+            inconsistent()
+        );
+        let height = tx_receipt.block_number.ok_or_else(inconsistent)?;
+        let block_hash = tx_receipt.block_hash.ok_or_else(inconsistent)?;
+        ensure!(
+            tx_receipt.logs.iter().all(|log| {
+                log.transaction_hash == Some(tx_receipt.transaction_hash)
+                    && log.block_number == Some(height)
+                    && log.block_hash == Some(block_hash)
+                    && log.transaction_index == Some(tx_receipt.transaction_index)
+                    && !log.is_removed()
+            }),
+            inconsistent()
+        );
+        if incoming_pre_request.kind.peer_change_direction().is_some() {
+            let net = incoming_pre_request.network_id;
+            let tx = incoming_pre_request.hash;
+            let key = Self::peer_change_load_with_key(net, tx, incoming_pre_request.kind)
+                .map_or(tx, |(key, _, _)| key);
+            crate::recovery::ensure_peer_receipt_active::<T>(net, tx, key)?;
+        }
+        if tx_receipt.status == Some(0u64.into()) && tx_receipt.logs.is_empty() {
+            let network = incoming_pre_request.network_id;
+            let kind = incoming_pre_request.kind;
+            if network == T::GetEthNetworkId::get() && kind.peer_change_direction().is_some() {
+                if let Some((load, _)) =
+                    Self::peer_change_load(network, incoming_pre_request.hash, kind).filter(
+                        |(_, operation)| crate::ValMasterRequestEpoch::<T>::contains_key(operation),
+                    )
+                {
+                    ensure!(load == incoming_pre_request, inconsistent());
+                    Self::confirm_failed_peer_transaction(network, &tx_receipt)
+                        .map_err(|_| Error::<T>::FinalizedApprovalUnavailable)?;
+                }
+            }
+            return Err(Error::<T>::EthTransactionIsFailed);
+        }
+        ensure!(tx_receipt.status == Some(1u64.into()), inconsistent());
         if sp_io::storage::exists(common::recovery::POLICY_STORAGE_KEY)
             && matches!(
                 incoming_pre_request.kind,
@@ -656,33 +728,7 @@ impl<T: Config> Pallet<T> {
                     | IncomingTransactionRequestKind::TransferXOR
             )
         {
-            // A public load hint has not reserved or credited any money. A
-            // complete mined receipt can therefore reject a failed transaction
-            // or one without a bridge deposit. Keep contradictory/incomplete
-            // metadata retryable. Pending monetary requests and scanner logs
-            // bypass this classification and retain the stricter retry policy.
-            let inconsistent = || Error::<T>::JsonDeserializationError;
-            ensure!(
-                tx_receipt.transaction_hash.0 == incoming_pre_request.hash.0
-                    && !tx_receipt.from.is_zero(),
-                inconsistent()
-            );
-            let height = tx_receipt.block_number.ok_or_else(inconsistent)?;
-            let block_hash = tx_receipt.block_hash.ok_or_else(inconsistent)?;
-            ensure!(
-                tx_receipt.logs.iter().all(|log| {
-                    log.transaction_hash == Some(tx_receipt.transaction_hash)
-                        && log.block_number == Some(height)
-                        && log.block_hash == Some(block_hash)
-                        && log.transaction_index == Some(tx_receipt.transaction_index)
-                        && !log.removed.unwrap_or(true)
-                }),
-                inconsistent()
-            );
-            if tx_receipt.status == Some(0u64.into()) && tx_receipt.logs.is_empty() {
-                return Err(Error::<T>::EthTransactionIsFailed);
-            }
-            ensure!(tx_receipt.status == Some(1u64.into()), inconsistent());
+            ensure!(!tx_receipt.from.is_zero(), inconsistent());
             ensure!(
                 tx_receipt.logs.iter().any(|log| {
                     log.topics.first().map(|topic| topic.0) == Some(DEPOSIT_TOPIC.0)
@@ -696,25 +742,71 @@ impl<T: Config> Pallet<T> {
             );
             return Self::parse_attributed_transfer(tx_receipt, incoming_pre_request, None);
         }
-        let tx_approved = tx_receipt.is_approved();
-        ensure!(tx_approved, Error::<T>::EthTransactionIsFailed);
         let kind = incoming_pre_request.kind;
         let network_id = incoming_pre_request.network_id;
 
-        // For XOR and VAL contracts compatibility.
-        if kind.is_compat() {
-            let tx = Self::load_tx(H256(tx_receipt.transaction_hash.0), network_id)?;
-            return Self::parse_old_incoming_request_method_call(incoming_pre_request, tx);
+        if let Some(added) = kind.peer_change_direction() {
+            let Some((load, bound)) =
+                Self::peer_change_load(network_id, incoming_pre_request.hash, kind)
+            else {
+                // An old load without an operation reference must await reconciliation.
+                return Err(Error::<T>::JsonDeserializationError);
+            };
+            ensure!(load == incoming_pre_request, Error::<T>::WrongPendingPeer);
+            if network_id == T::GetEthNetworkId::get()
+                && crate::ValMasterRequestEpoch::<T>::contains_key(bound)
+            {
+                return Self::parse_governed_peer_receipt(&tx_receipt, load, bound, added);
+            }
+
+            let tx = Self::load_tx(incoming_pre_request.hash, network_id)?;
+            ensure!(
+                tx.to == tx_receipt.to
+                    && tx.from == tx_receipt.from
+                    && tx.block_hash == Some(block_hash)
+                    && tx.block_number == Some(height)
+                    && tx.transaction_index == Some(tx_receipt.transaction_index),
+                inconsistent()
+            );
+            let (call_added, peer, operation) = Self::peer_method(&tx.input.0)?;
+            ensure!(added == call_added, Error::<T>::InvalidFunctionInput);
+            ensure!(bound == operation, Error::<T>::WrongPendingPeer);
+            let incoming = if kind.is_compat() {
+                Self::parse_old_incoming_request_method_call(incoming_pre_request, tx)?
+            } else {
+                ensure!(
+                    tx.to.map(|to| to.0) == Some(Self::bridge_contract_address(network_id).0),
+                    Error::<T>::UnknownContractAddress
+                );
+                let event = Self::parse_main_event(network_id, &tx_receipt.logs, kind)?;
+                ensure!(
+                    matches!(&event, ContractEvent::ChangePeers(address, removed) if *address == peer && *removed != added),
+                    Error::<T>::InvalidFunctionInput
+                );
+                let mut incoming = IncomingRequest::<T>::try_from_contract_event(
+                    event,
+                    incoming_pre_request,
+                    height.as_u64(),
+                )?;
+                if let IncomingRequest::ChangePeers(change) = &mut incoming {
+                    if !added {
+                        change.peer_account_id = crate::PendingPeer::<T>::get(network_id);
+                    }
+                }
+                incoming
+            };
+            incoming.ensure_control_binding()?;
+            return Ok(incoming);
         }
 
-        let at_height = tx_receipt
-            .block_number
-            .ok_or(Error::<T>::EthTransactionIsPending)?
-            .as_u64();
-
+        let at_height = height.as_u64();
         let call = Self::parse_main_event(network_id, &tx_receipt.logs, kind)?;
-        // TODO (optimization): pre-validate the parsed calls.
-        IncomingRequest::<T>::try_from_contract_event(call, incoming_pre_request, at_height)
+        let incoming =
+            IncomingRequest::<T>::try_from_contract_event(call, incoming_pre_request, at_height)?;
+        incoming
+            .ensure_control_binding()
+            .map_err(|_| inconsistent())?;
+        Ok(incoming)
     }
 
     /// Checks that the given contract address is known to the bridge network.
@@ -746,7 +838,7 @@ impl<T: Config> Pallet<T> {
         }
         let s_networks_ids = StorageValueRef::persistent(STORAGE_NETWORK_IDS_KEY);
 
-        let substrate_finalized_height = match Self::handle_substrate() {
+        let finalized_head = match Self::handle_substrate() {
             Ok(v) => v,
             Err(_e) => {
                 return;
@@ -759,7 +851,7 @@ impl<T: Config> Pallet<T> {
             .flatten()
             .unwrap_or_default();
         for network_id in network_ids {
-            Self::handle_network(network_id, substrate_finalized_height);
+            Self::handle_network(network_id, finalized_head);
         }
     }
 }
@@ -787,6 +879,10 @@ pub struct SignatureParams {
 }
 
 impl SignatureParams {
+    pub(crate) fn has_low_s(&self) -> bool {
+        common::eth::has_low_s(&self.s)
+    }
+
     /// Storage and RPC expose raw parity; Ethereum clients add 27 for `ecrecover`.
     /// Accept the historical wire spelling without exporting 54/55 to those clients.
     pub(crate) fn canonical_recovery_id(mut self) -> Option<Self> {

@@ -28,15 +28,17 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use crate::contract::ContractEvent;
+use crate::offchain::val_mint_receipt::ValMintObservation;
 use crate::offchain::{
     get_storage_value_or_clear, increment_offchain_metric_u64, set_offchain_metric_u64,
-    SignedTransactionData,
+    FinalizedHead, SignedTransactionData,
 };
+#[cfg(test)]
+use crate::requests::LoadIncomingTransactionRequest;
 use crate::requests::{
     IncomingMarkAsDoneRequest, IncomingMetaRequestKind, IncomingRequest,
-    IncomingTransactionRequestKind, LoadIncomingMetaRequest, LoadIncomingRequest,
-    LoadIncomingTransactionRequest, OffchainRequest, OutgoingRequest,
+    IncomingTransactionRequestKind, LoadIncomingMetaRequest, LoadIncomingRequest, OffchainRequest,
+    OutgoingRequest,
 };
 use crate::types::{Log, SubstrateBlockLimited};
 use crate::{
@@ -65,7 +67,7 @@ use frame_support::sp_runtime::traits::{
     IdentifyAccount, One, Saturating, UniqueSaturatedInto, Zero,
 };
 use frame_support::sp_runtime::RuntimeAppPublic;
-use frame_support::traits::{Get, IsSubType};
+use frame_support::traits::Get;
 use frame_support::{ensure, fail};
 use frame_system::offchain::{AppCrypto, CreateSignedTransaction, Signer};
 use rustc_hex::ToHex;
@@ -74,7 +76,6 @@ use sp_core::H256;
 use sp_io::hashing::blake2_256;
 use sp_std::collections::btree_map::BTreeMap;
 use sp_std::collections::btree_set::BTreeSet;
-use sp_std::convert::TryInto;
 
 // Revisit learned provider/body limits without retrying a rejected range every other scan.
 const LOG_RANGE_LIMIT_RETRY_DELAY_MS: u64 = 30 * 60 * 1000;
@@ -83,6 +84,14 @@ const LOG_RANGE_LIMIT_RETRY_DELAY_MS: u64 = 30 * 60 * 1000;
 enum RequestHandling {
     Handled,
     WaitingForPeerDelay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WithdrawalImport {
+    Submitted(u64),
+    Skipped,
+    OtherMethod,
+    Deferred,
 }
 
 #[cfg(test)]
@@ -101,8 +110,15 @@ mod attacker_attribution;
 #[path = "../tests/withdrawal_logs.rs"]
 mod withdrawal_logs;
 
+#[cfg(test)]
+#[path = "../tests/val_mint_import.rs"]
+mod val_mint_import;
+
 #[path = "withdrawal_backfill.rs"]
 mod withdrawal_backfill;
+
+#[path = "val_mint_backfill.rs"]
+mod val_mint_backfill;
 
 #[cfg(test)]
 #[path = "../tests/withdrawal_backfill.rs"]
@@ -185,23 +201,35 @@ impl<T: Config> Pallet<T> {
         (pending_requests, zero_approval_requests)
     }
 
-    fn has_pending_approval_tx(_network_id: T::NetworkId, request_hash: H256) -> bool {
-        let request_hash_bytes = request_hash.as_bytes();
+    pub(crate) fn handled_request_key(network: T::NetworkId, hash: H256) -> String {
+        format!(
+            "eth-bridge-ocw::handled-request-v2-{:?}-{:?}",
+            network, hash
+        )
+    }
+
+    pub(super) fn reschedule_queued_request(network_id: T::NetworkId, hash: H256) {
+        if RequestStatuses::<T>::get(network_id, hash)
+            == Some(crate::requests::RequestStatus::Pending)
+        {
+            let key = Self::handled_request_key(network_id, hash);
+            StorageValueRef::persistent(key.as_bytes()).clear();
+        }
+    }
+
+    fn has_pending_approval_tx(network_id: T::NetworkId, request_hash: H256) -> bool {
         let mut storage = StorageValueRef::persistent(STORAGE_PENDING_TRANSACTIONS_KEY);
         get_storage_value_or_clear::<BTreeMap<H256, SignedTransactionData<T>>>(
             &mut storage,
             "pending transactions",
         )
-        .map(|transactions| {
-            transactions.values().any(|transaction| {
-                transaction
-                    .call
-                    .encode()
-                    .windows(request_hash_bytes.len())
-                    .any(|window| window == request_hash_bytes)
+        .is_some_and(|transactions| {
+            transactions.values().any(|tx| {
+                matches!(frame_support::traits::IsSubType::<Call<T>>::is_sub_type(&tx.call),
+                Some(Call::approve_request { network_id: network, hash, .. })
+                    if *network == network_id && *hash == request_hash)
             })
         })
-        .unwrap_or(false)
     }
 
     /// Whether this peer key's signing delay for an outgoing request has passed.
@@ -221,13 +249,18 @@ impl<T: Config> Pallet<T> {
             return true;
         }
         let now = sp_io::offchain::timestamp().unix_millis();
-        let key = (
+        let mut key = (
             STORAGE_OUTGOING_APPROVAL_DELAY_START_KEY,
             network_id,
             request_hash,
             peer,
         )
             .encode();
+        if network_id == T::GetEthNetworkId::get() {
+            if let Some(epoch) = crate::ValMasterRequestEpoch::<T>::get(request_hash) {
+                epoch.encode_to(&mut key);
+            }
+        }
         let timer = StorageValueRef::persistent(&key);
         if let Ok(Some(started_at)) = timer.get::<u64>() {
             if started_at <= now {
@@ -248,23 +281,25 @@ impl<T: Config> Pallet<T> {
     /// Encodes the given outgoing request to Ethereum ABI, then signs the data by off-chain worker's
     /// key and sends the approve as a signed transaction.
     fn handle_outgoing_request(
-        request: OutgoingRequest<T>,
+        network_id: T::NetworkId,
         hash: H256,
+        finalized: FinalizedHead<frame_system::pallet_prelude::BlockNumberFor<T>>,
     ) -> Result<RequestHandling, Error<T>> {
-        crate::recovery::ensure_outgoing_active::<T>(request.network_id(), hash)?;
+        Self::ensure_val_approval_or_settlement(network_id, hash)?;
         let signer = Signer::<T, T::PeerId>::any_account();
         if !signer.can_sign() {
             error!(
                 "No local account available for outgoing approval. network_id={:?} request_hash={:?}",
-                request.network_id(),
+                network_id,
                 hash,
             );
             return Err(<Error<T>>::NoLocalAccountForSigning);
         }
-        let peers = Self::peers(request.network_id());
-        let mut ready = Vec::new();
+        let peers = Self::peers(network_id);
         let mut waiting_for_delay = false;
         let mut found_local_peer_key = false;
+        let mut finalized_mismatch = false;
+        let mut attempted_submission = false;
 
         for runtime_key in
             <T::PeerId as AppCrypto<T::Public, T::Signature>>::RuntimeAppPublic::all()
@@ -288,65 +323,115 @@ impl<T: Config> Pallet<T> {
                 continue;
             }
 
-            if !Self::outgoing_approval_delay_elapsed(request.network_id(), hash, &ocw_public) {
+            if !Self::outgoing_approval_delay_elapsed(network_id, hash, &ocw_public) {
                 waiting_for_delay = true;
                 continue;
             }
-            ready.push((signer, signer_account, ocw_public));
-        }
-        if ready.is_empty() && waiting_for_delay {
-            return Ok(RequestHandling::WaitingForPeerDelay);
-        }
-
-        let encoded_request = request.to_eth_abi(hash)?;
-        let message = common::eth::prepare_message(encoded_request.as_raw()).serialize();
-        let mut retry_cached = false;
-        for (signer, signer_account, ocw_public) in ready {
+            let current_number = frame_system::Pallet::<T>::block_number();
+            ensure!(
+                finalized.number <= current_number
+                    && frame_system::BlockHash::<T>::contains_key(finalized.number)
+                    && frame_system::Pallet::<T>::block_hash(finalized.number).as_ref()
+                        == finalized.hash.as_bytes(),
+                Error::<T>::FinalizedApprovalUnavailable
+            );
+            let message = Self::outgoing_approval_digest(network_id, hash, &signer_account)
+                .ok_or(Error::<T>::FinalizedApprovalUnavailable)?;
+            // Executive records the worker header hash in System::BlockHash. When the
+            // worker is executing at finality, its own state already supplies both checks.
+            if finalized.number != current_number
+                && Self::finalized_outgoing_approval_digest(
+                    finalized.hash,
+                    network_id,
+                    hash,
+                    &signer_account,
+                )
+                .map_err(|_| Error::<T>::FinalizedApprovalUnavailable)?
+                    != Some(message)
+            {
+                finalized_mismatch = true;
+                continue;
+            }
+            if network_id == T::GetEthNetworkId::get()
+                && crate::ValMasterRequestEpoch::<T>::contains_key(hash)
+            {
+                ensure!(
+                    crate::ValMasterDomainChangedAt::<T>::get()
+                        .is_some_and(|changed_at| changed_at <= finalized.number),
+                    Error::<T>::FinalizedApprovalUnavailable
+                );
+                let confirmed = Self::confirmed_val_master_block(network_id)
+                    .map_err(|_| Error::<T>::FinalizedApprovalUnavailable)?;
+                match crate::Requests::<T>::get(network_id, hash) {
+                    Some(OffchainRequest::Outgoing(
+                        crate::requests::OutgoingRequest::Transfer(_)
+                        | crate::requests::OutgoingRequest::AddPeerCompat(_)
+                        | crate::requests::OutgoingRequest::RemovePeerCompat(_),
+                        _,
+                    )) => Self::check_val_reapproval_anchor(network_id, hash, confirmed),
+                    Some(OffchainRequest::Outgoing(
+                        crate::requests::OutgoingRequest::AddPeer(_)
+                        | crate::requests::OutgoingRequest::RemovePeer(_),
+                        _,
+                    )) => Self::verify_val_master_at(network_id, confirmed),
+                    _ => Err(Error::<T>::FinalizedApprovalUnavailable),
+                }
+                .map_err(|_| Error::<T>::FinalizedApprovalUnavailable)?;
+            }
             let Some(signature) =
                 sp_io::crypto::ecdsa_sign_prehashed(crate::KEY_TYPE, &ocw_public, &message)
             else {
                 error!(
                     "[{:?}] Failed to sign approve payload. network_id={:?} request_hash={:?}",
-                    signer_account,
-                    request.network_id(),
-                    hash,
+                    signer_account, network_id, hash,
                 );
                 continue;
             };
+            let signature_params =
+                crate::offchain::SignatureParams::from_ecdsa_signature(&signature);
+            if !common::eth::is_canonical_ecdsa_signature(&signature.0)
+                || Self::recover_prepared_message_signer(
+                    &secp256k1::Message::parse(&message),
+                    &signature_params,
+                )
+                .as_ref()
+                    != Some(&ocw_public)
+            {
+                error!(
+                    "Keystore returned an invalid outgoing approval for {:?}",
+                    hash
+                );
+                continue;
+            }
             let call = Call::approve_request {
                 ocw_public,
                 hash,
-                signature_params: crate::offchain::SignatureParams::from_ecdsa_signature(
-                    &signature,
-                ),
-                network_id: request.network_id(),
+                signature_params,
+                network_id,
             };
             match Self::send_signed_transaction(&signer, &call) {
-                Some((account, res)) => {
-                    let cached = Self::add_pending_extrinsic(call, &account, res.is_ok());
-                    retry_cached |= cached;
-                    match res {
-                        Ok(()) if cached => {
-                            trace!("Signed transaction sent");
-                            return Ok(RequestHandling::Handled);
-                        }
-                        Ok(()) => return Err(Error::<T>::FailedToSignMessage),
-                        Err(e) => {
-                            error!(
+                Some((account, res)) => match res {
+                    Ok(_) => {
+                        trace!("Signed transaction sent");
+                        return Ok(RequestHandling::Handled);
+                    }
+                    Err(e) => {
+                        // A signed transaction exists in the retry cache even if the pool refused it.
+                        attempted_submission = true;
+                        error!(
                                 "[{:?}] Failed in handle_outgoing_transfer. network_id={:?} request_hash={:?} error={:?}",
                                 account.id,
-                                request.network_id(),
+                                network_id,
                                 hash,
                                 e,
                             );
-                        }
                     }
-                }
+                },
                 None => {
                     error!(
                         "[{:?}] Failed in handle_outgoing_transfer. network_id={:?} request_hash={:?}",
                         signer_account,
-                        request.network_id(),
+                        network_id,
                         hash,
                     );
                 }
@@ -356,31 +441,34 @@ impl<T: Config> Pallet<T> {
         if !found_local_peer_key {
             error!(
                 "No local bridge peer key available for outgoing approval. network_id={:?} request_hash={:?}",
-                request.network_id(),
+                network_id,
                 hash,
             );
             Self::record_outgoing_approval_failure(
-                request.network_id(),
+                network_id,
                 OUTGOING_APPROVAL_FAILURE_NO_LOCAL_PEER_KEY,
             );
             return Err(Error::<T>::NoLocalAccountForSigning);
         }
-        // If the node refused key use before submission or while building the
-        // retry record, leave the request eligible for the next worker pass.
-        if !retry_cached {
+        if waiting_for_delay && !attempted_submission {
+            return Ok(RequestHandling::WaitingForPeerDelay);
+        }
+        if finalized_mismatch && !attempted_submission {
+            return Err(Error::<T>::FinalizedApprovalUnavailable);
+        }
+        if !attempted_submission {
             error!(
                 "Failed to sign outgoing approval payload. network_id={:?} request_hash={:?}",
-                request.network_id(),
-                hash,
+                network_id, hash,
             );
             Self::record_outgoing_approval_failure(
-                request.network_id(),
+                network_id,
                 OUTGOING_APPROVAL_FAILURE_FAILED_SIGN,
             );
             return Err(Error::<T>::FailedToSignMessage);
         }
         Self::record_outgoing_approval_failure(
-            request.network_id(),
+            network_id,
             OUTGOING_APPROVAL_FAILURE_FAILED_SEND_SIGNED_TX,
         );
         Err(Error::<T>::FailedToSendSignedTransaction)
@@ -406,9 +494,8 @@ impl<T: Config> Pallet<T> {
         Self::send_finalize_incoming_request(hash, request.timepoint(), network_id)
     }
 
-    /// Removes all extrinsics presented in the `block` from pending transactions storage. If some
-    /// extrinsic weren't sent or finalized for a long time
-    /// (`SUBSTRATE_MAX_BLOCK_NUM_EXPECTING_UNTIL_FINALIZATION`), it's re-sent.
+    /// Retire included transactions and rebuild overdue work from the canonical
+    /// request queue or confirmed sidechain logs.
     fn handle_substrate_block(
         block: SubstrateBlockLimited,
         current_height: frame_system::pallet_prelude::BlockNumberFor<T>,
@@ -428,51 +515,40 @@ impl<T: Config> Pallet<T> {
                 // Transaction has been finalized, remove it from pending txs.
                 txs.remove(&hash);
             }
-            let signer = Self::get_signer()?;
-            // Re-send all transactions that weren't sent or finalized.
-            let mut resent_num = 0;
+            let mut rescheduled = 0;
             let mut failed_txs_tmp = Vec::new();
             let txs = txs
                 .into_iter()
-                .filter_map(|(mut hash, mut tx)| {
-                    let not_sent_or_too_long_finalization = tx
-                        .submitted_at
-                        .map(|submitted_height| {
-                            current_height
-                                > submitted_height
-                                    + SUBSTRATE_MAX_BLOCK_NUM_EXPECTING_UNTIL_FINALIZATION.into()
-                        })
-                        .unwrap_or(true);
-                    if not_sent_or_too_long_finalization {
-                        let should_resend = resent_num < MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE;
-                        if should_resend {
-                            if tx.resend(&signer) {
-                                resent_num += 1;
-                                // Update key = extrinsic hash.
-                            } else {
-                                let key = format!(
-                                    "eth-bridge-ocw::pending-transactions-retries-v2-{:?}",
-                                    tx.extrinsic_hash
-                                );
-                                let mut s_retries = StorageValueRef::persistent(key.as_bytes());
-                                let mut retries: u16 =
-                                    s_retries.get().ok().flatten().unwrap_or_default();
-                                retries = retries.saturating_add(1);
-                                // If re-send limit exceeded - remove.
-                                if retries > MAX_FAILED_SEND_SIGNED_TX_RETRIES {
-                                    failed_txs_tmp.push(tx);
-                                    s_retries.clear();
-                                    return None;
-                                } else {
-                                    s_retries.set(&retries);
-                                }
-                            }
-                        }
-                        hash = tx.extrinsic_hash;
+                .filter_map(|(hash, tx)| {
+                    if tx.submitted_at.is_some_and(|height| {
+                        current_height
+                            <= height.saturating_add(
+                                SUBSTRATE_MAX_BLOCK_NUM_EXPECTING_UNTIL_FINALIZATION.into(),
+                            )
+                    }) || rescheduled >= MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE
+                    {
+                        return Some((hash, tx));
                     }
-                    Some((hash, tx))
+                    rescheduled += 1;
+                    // A failed submission may be rebuilt with a new extrinsic hash.
+                    // Count consecutive failures against the underlying call.
+                    let counter_key = tx.retry_counter_key();
+                    let mut storage = StorageValueRef::persistent(&counter_key);
+                    if tx.submitted_at.is_none() {
+                        let retries = storage.get::<u16>().ok().flatten().unwrap_or_default();
+                        if retries >= MAX_FAILED_SEND_SIGNED_TX_RETRIES {
+                            storage.clear();
+                            failed_txs_tmp.push(tx);
+                            return None;
+                        }
+                        storage.set(&retries.saturating_add(1));
+                    } else {
+                        storage.clear();
+                    }
+                    tx.reschedule();
+                    None
                 })
-                .collect::<BTreeMap<H256, SignedTransactionData<T>>>();
+                .collect::<BTreeMap<_, _>>();
             if !failed_txs_tmp.is_empty() {
                 let mut s_failed_pending_txs =
                     StorageValueRef::persistent(STORAGE_FAILED_PENDING_TRANSACTIONS_KEY);
@@ -492,10 +568,106 @@ impl<T: Config> Pallet<T> {
         Ok(())
     }
 
+    /// Retry through the worker that originally collected the evidence. Saved calls
+    /// can outlive a reorganization, a registry change, or a recovery policy change.
+    pub(crate) fn reschedule_incoming_call(call: &crate::Call<T>) {
+        let (network_id, hash) = match call {
+            crate::Call::register_incoming_request { incoming_request } => {
+                (incoming_request.network_id(), incoming_request.replay_key())
+            }
+            crate::Call::finalize_incoming_request { network_id, hash }
+            | crate::Call::abort_request {
+                network_id, hash, ..
+            } => (*network_id, *hash),
+            crate::Call::import_incoming_request {
+                load_incoming_request,
+                incoming_request_result,
+                ..
+            } => {
+                let network = load_incoming_request.network_id();
+                let hash = load_incoming_request.hash();
+                if let MultiChainHeight::Sidechain(height) =
+                    load_incoming_request.timepoint().height
+                {
+                    if let (
+                        LoadIncomingRequest::Meta(load, _),
+                        Ok(IncomingRequest::MarkAsDone(mark)),
+                    ) = (load_incoming_request, incoming_request_result)
+                    {
+                        if load.kind == IncomingMetaRequestKind::MarkAsDone
+                            && load.hash == mark.outgoing_request_hash
+                            && network == mark.network_id
+                            && load.timepoint == mark.timepoint
+                            && mark.at_height == height
+                            && Self::registered_val_mint(network, mark.outgoing_request_hash)
+                                .is_ok_and(|v| v.is_some())
+                        {
+                            Self::remember_val_mint_retry(network, height);
+                            return;
+                        }
+                    }
+                    let retry_scanner = match load_incoming_request {
+                        LoadIncomingRequest::DepositLog(load, pos)
+                        | LoadIncomingRequest::LegacyDepositLog(load, pos, _) => {
+                            if Self::validate_deposit_import(
+                                load_incoming_request,
+                                incoming_request_result,
+                            )
+                            .is_err()
+                            {
+                                return;
+                            }
+                            let kind = if pos.index == pos.first {
+                                IncomingTransactionRequestKind::Transfer
+                            } else {
+                                IncomingTransactionRequestKind::TransferAt(pos.index)
+                            };
+                            if matches!(
+                                Requests::<T>::get(network, hash),
+                                Some(OffchainRequest::LoadIncoming(LoadIncomingRequest::Transaction(hint)))
+                                    if hint.hash == load.hash && hint.kind == kind && hint.network_id == network
+                                    && matches!(hint.timepoint.height, MultiChainHeight::Thischain(_))
+                                    && RequestStatuses::<T>::get(network, hash) == Some(crate::requests::RequestStatus::Pending)
+                            ) {
+                                // A public hint may target the VAL master outside the bridge
+                                // scanner's filter. Reopen the original queue item so the
+                                // worker reads the receipt again and checks confirmation depth.
+                                Self::reschedule_queued_request(network, hash);
+                                return;
+                            }
+                            Self::should_import_deposit_log(network, load.hash, *pos)
+                        }
+                        _ => Self::should_import_sidechain_transaction(network, hash),
+                    };
+                    if retry_scanner {
+                        let key = crate::eth_scan_cursor_key(network);
+                        let cursor = StorageValueRef::persistent(&key);
+                        // A retry can rewind a valid cursor. It cannot repair a
+                        // corrupt cursor or supply the audited recovery starting point.
+                        let rewind = match Self::eth_scan_cursor(network) {
+                            Ok(Some(from)) => from > height,
+                            Ok(None) => {
+                                !sp_io::storage::exists(common::recovery::POLICY_STORAGE_KEY)
+                            }
+                            Err(_) => false,
+                        };
+                        if rewind {
+                            cursor.set(&height);
+                        }
+                    }
+                    return;
+                }
+                (network, hash)
+            }
+            _ => return,
+        };
+        Self::reschedule_queued_request(network_id, hash);
+    }
+
     /// Handles a special case of an incoming request - marking as done.
     ///
-    /// This special flow (unlike `parse_incoming_request`) only queries the contract's `used`
-    /// variable to check if the request was actually made.
+    /// V2 VAL requests require the scanner’s sidechain position and mint evidence.
+    /// Other requests use their established on-chain completion check.
     fn handle_mark_as_done_incoming_request(
         pre_request: LoadIncomingMetaRequest<T>,
         pre_request_hash: H256,
@@ -516,11 +688,7 @@ impl<T: Config> Pallet<T> {
         Self::send_register_incoming_request(request, timepoint, network_id)
     }
 
-    /// Handles the given off-chain request.
-    ///
-    /// The function delegates further handling depending on request type.
-    /// There are 4 flows. 3 for incoming request: handle 'mark as done', handle 'cancel outgoing
-    /// request' and for the rest, and only one for all outgoing requests.
+    /// Load incoming evidence or finalize an incoming request already in the native queue.
     fn handle_offchain_request(request: OffchainRequest<T>) -> Result<RequestHandling, Error<T>> {
         crate::recovery::ensure_request_active::<T>(&request)?;
         debug!("Handling request: {:?}", request.hash());
@@ -529,7 +697,29 @@ impl<T: Config> Pallet<T> {
                 let network_id = request.network_id();
                 let timepoint = request.timepoint();
                 match request {
-                    LoadIncomingRequest::Transaction(request) => {
+                    LoadIncomingRequest::Transaction(load)
+                        if matches!(
+                            load.kind,
+                            IncomingTransactionRequestKind::Transfer
+                                | IncomingTransactionRequestKind::TransferAt(_)
+                        ) =>
+                    {
+                        let receipt = Self::load_incoming_receipt(&load)?;
+                        Self::handle_deposit_hint(receipt, load)
+                    }
+                    // Full log imports are registered and finalized atomically by the bridge multisig.
+                    LoadIncomingRequest::DepositLog(..)
+                    | LoadIncomingRequest::LegacyDepositLog(..) => {
+                        Err(Error::<T>::FinalizedApprovalUnavailable)
+                    }
+                    LoadIncomingRequest::Transaction(load)
+                        if load.kind.peer_change_direction().is_some() =>
+                    {
+                        return Err(Error::<T>::JsonDeserializationError);
+                    }
+                    LoadIncomingRequest::Transaction(request)
+                    | LoadIncomingRequest::PeerChange(request, _)
+                    | LoadIncomingRequest::GovernedPeerChange(request, _) => {
                         let tx_hash = request.hash;
                         let kind = request.kind;
                         debug!("Loading approved tx {}", tx_hash);
@@ -538,16 +728,7 @@ impl<T: Config> Pallet<T> {
                                 || !crate::migration::is_legacy_ethereum_xor_decommissioned::<T>(),
                             Error::<T>::DeprecatedLegacyXor
                         );
-                        let tx = if sp_io::storage::exists(common::recovery::POLICY_STORAGE_KEY)
-                            && matches!(
-                                kind,
-                                IncomingTransactionRequestKind::Transfer
-                                    | IncomingTransactionRequestKind::TransferXOR
-                            ) {
-                            Self::load_transfer_receipt(tx_hash, network_id)?
-                        } else {
-                            Self::load_tx_receipt(tx_hash, network_id)?
-                        };
+                        let tx = Self::load_incoming_receipt(&request)?;
                         let mut incoming_request = Self::parse_incoming_request(tx, request)?;
                         // Legacy path kept for already queued requests before decommission. New
                         // `TransferXOR` pre-requests are blocked in `request_from_sidechain`.
@@ -588,9 +769,8 @@ impl<T: Config> Pallet<T> {
                     }
                 }
             }
-            OffchainRequest::Outgoing(request, hash) => {
-                return Self::handle_outgoing_request(request, hash);
-            }
+            // Outgoing signatures require the queue's trusted network/key and finalized head.
+            OffchainRequest::Outgoing(_, _) => Err(Error::<T>::ExpectedIncomingRequest),
             OffchainRequest::Incoming(request, hash) => {
                 Self::handle_pending_incoming_requests(request, hash)
             }
@@ -611,11 +791,18 @@ impl<T: Config> Pallet<T> {
         .transpose()
     }
 
-    fn log_timepoint(log: &Log) -> Result<(u64, crate::Timepoint<T>), Error<T>> {
+    fn log_timepoint(
+        log: &Log,
+        confirmed_range: core::ops::RangeInclusive<u64>,
+    ) -> Result<(u64, crate::Timepoint<T>), Error<T>> {
         let at_height = log
             .block_number
             .ok_or(Error::<T>::EthTransactionIsPending)?
             .as_u64();
+        ensure!(
+            confirmed_range.contains(&at_height),
+            Error::<T>::JsonDeserializationError
+        );
         let transaction_index = log
             .transaction_index
             .ok_or(Error::<T>::EthTransactionIsPending)?
@@ -630,76 +817,53 @@ impl<T: Config> Pallet<T> {
     fn import_deposit_log(
         log: &Log,
         network_id: T::NetworkId,
+        confirmed_range: core::ops::RangeInclusive<u64>,
         attribute_sender: bool,
         imported_deposits: &mut BTreeSet<H256>,
+        receipt_cache: &mut Option<super::deposits::DepositReceipt>,
     ) -> Result<Option<u64>, Error<T>> {
         if Self::ensure_known_contract(log.address.0.into(), network_id).is_err() {
             return Ok(None);
         }
-        let event = match Self::parse_deposit_event_from_known_contract(network_id, log) {
-            Ok(v) => v,
-            Err(e) => {
-                info!("Skipped {:?}, error: {:?}", log, e);
-                return Ok(None);
-            }
-        };
-        let tx_hash = H256(
+        if Self::parse_deposit_event_from_known_contract(network_id, log).is_err() {
+            return Ok(None);
+        }
+        let tx = H256(
             log.transaction_hash
                 .ok_or(Error::<T>::EthTransactionIsPending)?
                 .0,
         );
-        if attribute_sender && !imported_deposits.insert(tx_hash) {
-            // All deposits in a receipt share one replay identity.
+        // Raw legacy failures and unauthenticated remnants cannot release any log
+        // in this transaction, including siblings. A completed historical transfer
+        // still needs its receipt to establish exactly which event was paid.
+        if !Self::should_import_sidechain_transaction(network_id, tx)
+            && !crate::DepositFirstLog::<T>::contains_key(network_id, tx)
+            && Self::legacy_deposit_transfer(network_id, tx).is_none()
+        {
             return Ok(None);
         }
-        if !Self::should_import_sidechain_transaction(network_id, tx_hash) {
-            // Public pending/failed load hints cannot suppress the canonical
-            // deposit; authenticated attempts and their tombstones still do.
-            trace!("Skipped already submitted request: {:?}", tx_hash);
+        Self::log_timepoint(log, confirmed_range)?;
+        if receipt_cache
+            .as_ref()
+            .is_none_or(|batch| batch.transaction() != tx)
+        {
+            let receipt = Self::load_transfer_receipt(tx, network_id)?;
+            *receipt_cache = Some(
+                Self::deposit_receipt(receipt, network_id, tx)
+                    .map_err(|_| Error::<T>::JsonDeserializationError)?,
+            );
+        }
+        let batch = receipt_cache
+            .as_mut()
+            .ok_or(Error::<T>::JsonDeserializationError)?;
+        let position = batch.observed::<T>(log)?;
+        let key = position.replay_key(tx);
+        if imported_deposits.contains(&key) {
             return Ok(None);
         }
-        let (at_height, timepoint) = Self::log_timepoint(log)?;
-        info!("Got log [{}], {:?}", at_height, log);
-        let load_incoming_transaction_request = LoadIncomingTransactionRequest::new(
-            event.destination.clone(),
-            tx_hash,
-            timepoint,
-            IncomingTransactionRequestKind::Transfer,
-            network_id,
-        );
-        let inc_request_result = if attribute_sender {
-            // Fetch and bind the full receipt before publishing any import.
-            // A stale/mismatched log or unavailable receipt leaves the cursor
-            // unchanged and must never create a failed-import tombstone.
-            let receipt = Self::load_transfer_receipt(tx_hash, network_id)?;
-            Self::attributed_deposit_log(&receipt, &load_incoming_transaction_request, Some(log))?;
-            // Canonical economic errors retain native failed-import handling
-            // so an unsupported token/amount cannot stop all later deposits.
-            IncomingRequest::try_from_contract_event(
-                ContractEvent::Deposit(event),
-                load_incoming_transaction_request.clone(),
-                at_height,
-            )
-            .map(|mut request| {
-                if let IncomingRequest::Transfer(transfer) = &mut request {
-                    transfer.from = receipt.from.0.into();
-                }
-                request
-            })
-        } else {
-            // Preserve the original request bytes on pre-recovery chains.
-            IncomingRequest::try_from_contract_event(
-                ContractEvent::Deposit(event),
-                load_incoming_transaction_request.clone(),
-                at_height,
-            )
-        };
-        Self::send_import_incoming_request(
-            LoadIncomingRequest::Transaction(load_incoming_transaction_request),
-            inc_request_result.map_err(|e| e.into()),
-            network_id,
-        )?;
-        Ok(Some(at_height))
+        let height = Self::submit_receipt_deposit(batch, position, network_id, attribute_sender)?;
+        imported_deposits.insert(key);
+        Ok(height)
     }
 
     fn import_withdrawal_log(
@@ -708,23 +872,57 @@ impl<T: Config> Pallet<T> {
         confirmed_range: core::ops::RangeInclusive<u64>,
         imported_withdrawals: &mut BTreeSet<H256>,
     ) -> Result<Option<u64>, Error<T>> {
-        if log.is_removed() || log.address.0 != Self::bridge_contract_address(network_id).0 {
-            return Ok(None);
+        match Self::observe_withdrawal_log(log, network_id, confirmed_range, imported_withdrawals)?
+        {
+            WithdrawalImport::Submitted(height) => Ok(Some(height)),
+            WithdrawalImport::Skipped | WithdrawalImport::OtherMethod => Ok(None),
+            WithdrawalImport::Deferred => Err(Error::<T>::FinalizedApprovalUnavailable),
+        }
+    }
+
+    fn observe_withdrawal_log(
+        log: &Log,
+        network_id: T::NetworkId,
+        confirmed_range: core::ops::RangeInclusive<u64>,
+        imported_withdrawals: &mut BTreeSet<H256>,
+    ) -> Result<WithdrawalImport, Error<T>> {
+        if log.is_removed()
+            || log.topics.as_slice() != [crate::types::H256(crate::WITHDRAWAL_TOPIC.0)]
+        {
+            return Ok(WithdrawalImport::Skipped);
         }
         let Ok(bytes) = <[u8; 32]>::try_from(log.data.0.as_slice()) else {
-            return Ok(None);
+            return Ok(WithdrawalImport::Skipped);
         };
         // Hashi emits the native outgoing hash as the sole non-indexed argument.
         let outgoing_hash = H256(bytes);
-        if !imported_withdrawals.insert(outgoing_hash) {
-            return Ok(None);
+        if imported_withdrawals.contains(&outgoing_hash) {
+            return Ok(WithdrawalImport::Skipped);
         }
-        let Some(OffchainRequest::Outgoing(OutgoingRequest::Transfer(transfer), _)) =
+        let Some(OffchainRequest::Outgoing(OutgoingRequest::Transfer(transfer), stored_hash)) =
             Requests::<T>::get(network_id, outgoing_hash)
         else {
-            return Ok(None);
+            return Ok(WithdrawalImport::Skipped);
         };
-        let (at_height, timepoint) = Self::log_timepoint(log)?;
+        let val_mint = transfer.uses_legacy_master_contract_path();
+        let emitter = if val_mint {
+            if stored_hash != outgoing_hash
+                || transfer.network_id != network_id
+                || !crate::ValMasterRequestEpoch::<T>::contains_key(outgoing_hash)
+            {
+                return Ok(WithdrawalImport::Skipped);
+            }
+            let Some(master) = Self::val_mint_scan_master(network_id) else {
+                return Ok(WithdrawalImport::Skipped);
+            };
+            master
+        } else {
+            Self::bridge_contract_address(network_id)
+        };
+        if log.address.0 != emitter.0 {
+            return Ok(WithdrawalImport::Skipped);
+        }
+        let (at_height, timepoint) = Self::log_timepoint(log, confirmed_range)?;
         let meta = LoadIncomingMetaRequest::new(
             transfer.from.clone(),
             outgoing_hash,
@@ -737,30 +935,34 @@ impl<T: Config> Pallet<T> {
         };
         // Manual and scanned acknowledgements share eligibility and recovery checks.
         if load.validate().is_err() || RequestStatuses::<T>::contains_key(network_id, load.hash()) {
-            return Ok(None);
+            return Ok(WithdrawalImport::Skipped);
         }
 
-        let tx_hash = log
-            .transaction_hash
-            .ok_or(Error::<T>::EthTransactionIsPending)?;
-        ensure!(
-            confirmed_range.contains(&at_height),
-            Error::<T>::JsonDeserializationError
-        );
-        let receipt = Self::load_transfer_receipt(H256(tx_hash.0), network_id)?;
-        ensure!(
-            receipt.status == Some(1u64.into())
-                && log.block_hash.is_some()
-                && log.log_index.is_some()
-                && receipt.block_hash == log.block_hash
-                && receipt.block_number == log.block_number
-                && Some(receipt.transaction_index) == log.transaction_index
-                && receipt
-                    .logs
-                    .iter()
-                    .any(|event| !event.is_removed() && event.same_event(log)),
-            Error::<T>::JsonDeserializationError
-        );
+        if val_mint {
+            match Self::val_mint_log_matches(network_id, log, &transfer)? {
+                ValMintObservation::Mint => {}
+                ValMintObservation::OtherMethod => return Ok(WithdrawalImport::OtherMethod),
+                ValMintObservation::Defer => return Ok(WithdrawalImport::Deferred),
+            }
+        } else {
+            let tx_hash = log
+                .transaction_hash
+                .ok_or(Error::<T>::EthTransactionIsPending)?;
+            let receipt = Self::load_transfer_receipt(H256(tx_hash.0), network_id)?;
+            ensure!(
+                receipt.status == Some(1u64.into())
+                    && log.block_hash.is_some()
+                    && log.log_index.is_some()
+                    && receipt.block_hash == log.block_hash
+                    && receipt.block_number == log.block_number
+                    && Some(receipt.transaction_index) == log.transaction_index
+                    && receipt
+                        .logs
+                        .iter()
+                        .any(|event| !event.is_removed() && event.same_event(log)),
+                Error::<T>::JsonDeserializationError
+            );
+        }
 
         let incoming = IncomingRequest::MarkAsDone(IncomingMarkAsDoneRequest {
             outgoing_request_hash: outgoing_hash,
@@ -771,7 +973,114 @@ impl<T: Config> Pallet<T> {
             network_id,
         });
         Self::send_import_incoming_request(load, Ok(incoming), network_id)?;
-        Ok(Some(at_height))
+        imported_withdrawals.insert(outgoing_hash);
+        Ok(WithdrawalImport::Submitted(at_height))
+    }
+
+    fn val_mint_log_matches(
+        network: T::NetworkId,
+        log: &Log,
+        transfer: &crate::requests::OutgoingTransfer<T>,
+    ) -> Result<ValMintObservation, Error<T>> {
+        let hash = H256(
+            log.transaction_hash
+                .ok_or(Error::<T>::EthTransactionIsPending)?
+                .0,
+        );
+        let receipt = Self::load_transfer_receipt(hash, network)?;
+        let block = log.block_hash.ok_or(Error::<T>::EthTransactionIsPending)?;
+        let index = log
+            .transaction_index
+            .ok_or(Error::<T>::EthTransactionIsPending)?;
+        let tx = Self::eth_json_rpc_request(
+            "eth_getTransactionByBlockHashAndIndex",
+            &(block, index),
+            network,
+        )?;
+        Self::verify_val_mint_receipt(network, log, transfer, &tx, &receipt)
+    }
+
+    /// Each peer rechecks a V2 mint at the sidechain position carried by the
+    /// acknowledgement. A successful call to a different method can also set used(hash).
+    pub(crate) fn mark_as_done_exists(
+        mark: &IncomingMarkAsDoneRequest<T>,
+    ) -> Result<bool, Error<T>> {
+        let network = mark.network_id;
+        let hash = mark.outgoing_request_hash;
+        if let Some(transfer) = Self::registered_val_mint(network, hash)? {
+            return Self::reobserve_val_mint(mark, &transfer).map_err(|error| {
+                if error.should_retry() {
+                    error
+                } else {
+                    Error::<T>::JsonDeserializationError
+                }
+            });
+        }
+        Self::load_is_used_at(hash, network, mark.at_height.into())
+    }
+
+    fn registered_val_mint(
+        network: T::NetworkId,
+        hash: H256,
+    ) -> Result<Option<crate::requests::OutgoingTransfer<T>>, Error<T>> {
+        if crate::ValMasterRequestEpoch::<T>::contains_key(hash) {
+            if let Some(OffchainRequest::Outgoing(OutgoingRequest::Transfer(transfer), stored)) =
+                Requests::<T>::get(network, hash)
+            {
+                if transfer.uses_legacy_master_contract_path() {
+                    ensure!(
+                        stored == hash && transfer.network_id == network,
+                        Error::<T>::FinalizedApprovalUnavailable
+                    );
+                    return Ok(Some(transfer));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn reobserve_val_mint(
+        mark: &IncomingMarkAsDoneRequest<T>,
+        transfer: &crate::requests::OutgoingTransfer<T>,
+    ) -> Result<bool, Error<T>> {
+        let network = mark.network_id;
+        let hash = mark.outgoing_request_hash;
+        let height = mark.at_height;
+        let original = OffchainRequest::<T>::load_incoming_meta(LoadIncomingMetaRequest::new(
+            transfer.from.clone(),
+            hash,
+            mark.timepoint,
+            IncomingMetaRequestKind::MarkAsDone,
+            network,
+        ));
+        ensure!(
+            mark.timepoint.height == MultiChainHeight::Sidechain(height)
+                && mark.author == transfer.from
+                && mark.initial_request_hash == original.hash(),
+            Error::<T>::RequestNotFinalizedOnSidechain
+        );
+        let tip = Self::load_current_height(network)?;
+        ensure!(
+            tip.checked_sub(CONFIRMATION_INTERVAL)
+                .is_some_and(|confirmed| height <= confirmed),
+            Error::<T>::RequestNotFinalizedOnSidechain
+        );
+        for log in Self::load_val_mint_logs(network, height, height)? {
+            if log.is_removed()
+                || log.address.0 != Self::val_master_contract_address().0
+                || log.topics.as_slice() != [crate::types::H256(crate::WITHDRAWAL_TOPIC.0)]
+                || log.data.0.as_slice() != hash.as_bytes()
+            {
+                continue;
+            }
+            if Self::log_timepoint(&log, height..=height)?.1 == mark.timepoint
+                && Self::val_mint_log_matches(network, &log, transfer)? == ValMintObservation::Mint
+            {
+                return Ok(true);
+            }
+        }
+        // A transient empty/replaced log page is not evidence of a failed payout.
+        Err(Error::<T>::FinalizedApprovalUnavailable)
     }
 
     /// Import deposits and acknowledge completed outgoing transfers from confirmed bridge logs.
@@ -781,24 +1090,43 @@ impl<T: Config> Pallet<T> {
         new_to_handle_height: &mut u64,
         network_id: T::NetworkId,
     ) -> Result<(), Error<T>> {
-        let logs = Self::load_transfers_logs(network_id, from_block, to_block)?;
+        let mut logs = Self::load_transfers_logs(network_id, from_block, to_block)?;
+        // The cursor can stop at the first new block. Process earlier events
+        // first even when a provider returns logs in a different order.
+        logs.sort_by_key(|log| (log.block_number, log.transaction_index, log.log_index));
         let attribute_sender = sp_io::storage::exists(common::recovery::POLICY_STORAGE_KEY);
         let mut imported_deposits = BTreeSet::new();
+        let mut receipt_cache = None;
         let mut imported_withdrawals = BTreeSet::new();
         for log in logs {
+            // A mined transaction ordinal outside the native timepoint format
+            // cannot produce an import. Continue with the next event in this page.
+            if log
+                .transaction_index
+                .is_some_and(|index| index.as_u64() > u64::from(u32::MAX))
+            {
+                continue;
+            }
             let imported_height = match log.topics.as_slice() {
                 [topic] if topic.0 == crate::DEPOSIT_TOPIC.0 => Self::import_deposit_log(
                     &log,
                     network_id,
+                    from_block..=to_block,
                     attribute_sender,
                     &mut imported_deposits,
+                    &mut receipt_cache,
                 )?,
-                [topic] if topic.0 == crate::WITHDRAWAL_TOPIC.0 => Self::import_withdrawal_log(
-                    &log,
-                    network_id,
-                    from_block..=to_block,
-                    &mut imported_withdrawals,
-                )?,
+                [topic]
+                    if topic.0 == crate::WITHDRAWAL_TOPIC.0
+                        && log.address.0 == Self::bridge_contract_address(network_id).0 =>
+                {
+                    Self::import_withdrawal_log(
+                        &log,
+                        network_id,
+                        from_block..=to_block,
+                        &mut imported_withdrawals,
+                    )?
+                }
                 _ => continue,
             };
             let Some(at_height) = imported_height else {
@@ -824,63 +1152,27 @@ impl<T: Config> Pallet<T> {
                 "failed pending transactions",
             )
             .unwrap_or_default();
-        let mut to_remove = Vec::new();
-        for (key, tx) in &failed_txs {
-            // Retained bytes are not a trusted pallet-index encoding. Preserve
-            // unknown/malformed entries without slicing or signing them; use
-            // the same bounded, exact runtime-call decoder as live admission.
-            let Some(tx_call) = <<T as Config>::RuntimeCall as IsSubType<
-                bridge_multisig::Call<T>,
-            >>::is_sub_type(&tx.call) else {
-                continue;
-            };
-            let inner = match tx_call {
-                bridge_multisig::Call::as_multi_threshold_1 { call, .. } => {
-                    Some(call.as_ref().clone())
-                }
-                bridge_multisig::Call::as_multi { call, .. } => {
-                    bridge_multisig::Pallet::<T>::decode_call(&blake2_256(call), Some(call))
-                }
-                _ => continue,
-            };
-            let Some(inner) = inner else {
-                continue;
-            };
-            let Some(Call::<T>::import_incoming_request {
-                load_incoming_request,
-                ..
-            }) = <<T as Config>::RuntimeCall as IsSubType<Call<T>>>::is_sub_type(&inner)
-            else {
-                continue;
-            };
-            let network_id = load_incoming_request.network_id();
-            if crate::recovery::recovery_in_progress()
-                || !crate::BridgeStatuses::<T>::contains_key(network_id)
-            {
-                continue;
+        // Older runtimes left full signed calls in this queue. Recover work
+        // through the current producers and retire the old records.
+        for key in failed_txs
+            .keys()
+            .take(MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE as usize)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            if let Some(tx) = failed_txs.remove(&key) {
+                tx.reschedule();
             }
-            let tx_hash = load_incoming_request.hash();
-            if !Self::should_import_sidechain_transaction(network_id, tx_hash) {
-                to_remove.push(*key);
-                // Skip already submitted requests.
-                continue;
-            }
-            let _ = Self::send_transaction::<bridge_multisig::Call<T>>(tx_call.clone());
         }
-        if !to_remove.is_empty() {
-            for key in to_remove {
-                failed_txs.remove(&key);
-            }
-            s_failed_pending_txs.set(&failed_txs);
-        }
+        s_failed_pending_txs.set(&failed_txs);
     }
 
     pub(crate) fn handle_substrate(
-    ) -> Result<frame_system::pallet_prelude::BlockNumberFor<T>, Error<T>>
+    ) -> Result<FinalizedHead<frame_system::pallet_prelude::BlockNumberFor<T>>, Error<T>>
     where
         T: CreateSignedTransaction<<T as Config>::RuntimeCall>,
     {
-        let substrate_finalized_block = match Self::load_substrate_finalized_header() {
+        let finalized = match Self::load_substrate_finalized_head() {
             Ok(v) => v,
             Err(e) => {
                 info!(
@@ -891,8 +1183,9 @@ impl<T: Config> Pallet<T> {
             }
         };
 
-        let recovery_generation =
-            substrate_finalized_block.number.as_u64() / u64::from(RE_HANDLE_TXS_PERIOD);
+        let substrate_finalized_height = finalized.number;
+        let height: u64 = substrate_finalized_height.unique_saturated_into();
+        let recovery_generation = height / u64::from(RE_HANDLE_TXS_PERIOD);
         let mut s_recovery_generation = StorageValueRef::persistent(
             b"eth-bridge-ocw::failed-transactions-re-handle-generation-v2",
         );
@@ -915,12 +1208,6 @@ impl<T: Config> Pallet<T> {
             s_recovery_generation.set(&recovery_generation);
         }
 
-        let substrate_finalized_height: frame_system::pallet_prelude::BlockNumberFor<T> =
-            substrate_finalized_block
-                .number
-                .as_u64()
-                .try_into()
-                .map_err(|_| Error::<T>::InvalidUint)?;
         let s_sub_to_handle_from_height =
             StorageValueRef::persistent(STORAGE_SUB_TO_HANDLE_FROM_HEIGHT_KEY);
         let from_block_opt = s_sub_to_handle_from_height
@@ -945,14 +1232,14 @@ impl<T: Config> Pallet<T> {
                         "Failed to handle substrate block ({:?}). Skipping off-chain procedure.",
                         e
                     );
-                    return Ok(substrate_finalized_height);
+                    return Ok(finalized);
                 }
             };
             from_block += frame_system::pallet_prelude::BlockNumberFor::<T>::one();
             // Will not process block with height bigger than finalized height
             s_sub_to_handle_from_height.set(&from_block);
         }
-        Ok(substrate_finalized_height)
+        Ok(finalized)
     }
 
     fn handle_ethereum(
@@ -1002,6 +1289,9 @@ impl<T: Config> Pallet<T> {
             return Ok((current_eth_height, false));
         }
         if Self::backfill_withdrawals(network_id, from_block, current_eth_height) {
+            return Ok((current_eth_height, true));
+        }
+        if Self::backfill_val_mints(network_id, from_block, current_eth_height) {
             return Ok((current_eth_height, true));
         }
         let range_limit_key = format!("eth-bridge-ocw::eth-log-range-limit-v1-{:?}", network_id);
@@ -1266,10 +1556,11 @@ impl<T: Config> Pallet<T> {
     /// are added to local storage to not be handled twice by the off-chain worker.
     pub(crate) fn handle_network(
         network_id: T::NetworkId,
-        substrate_finalized_height: frame_system::pallet_prelude::BlockNumberFor<T>,
+        finalized: FinalizedHead<frame_system::pallet_prelude::BlockNumberFor<T>>,
     ) where
         T: CreateSignedTransaction<<T as Config>::RuntimeCall>,
     {
+        let substrate_finalized_height = finalized.number;
         let is_local_peer = Self::is_peer_for_network(network_id);
         Self::set_local_peer_ready_metric(network_id, is_local_peer);
         if !is_local_peer {
@@ -1327,7 +1618,9 @@ impl<T: Config> Pallet<T> {
 
         let mut stale_hashes = BTreeSet::new();
         for request_hash in RequestsQueue::<T>::get(network_id) {
-            if bridge_types::recovery::hashi_quarantined(network_id, request_hash) {
+            if bridge_types::recovery::hashi_quarantined(network_id, request_hash)
+                && Self::ensure_val_approval_or_settlement(network_id, request_hash).is_err()
+            {
                 continue;
             }
             let request = match Requests::<T>::get(network_id, request_hash) {
@@ -1337,18 +1630,35 @@ impl<T: Config> Pallet<T> {
                     continue;
                 }
             };
-            if request.network_id() != network_id {
+            if request.network_id() != network_id || request.hash() != request_hash {
                 continue;
             }
-            if crate::recovery::ensure_request_active::<T>(&request).is_err() {
+            let active = match &request {
+                OffchainRequest::Outgoing(_, _) => {
+                    Self::ensure_val_approval_or_settlement(network_id, request_hash)
+                }
+                other => crate::recovery::ensure_request_active::<T>(other),
+            };
+            if active.is_err() {
                 continue;
             }
             if request.should_be_skipped() {
                 debug!("Temporary skip request: {:?}", request_hash);
                 continue;
             }
-            let request_submission_height: frame_system::pallet_prelude::BlockNumberFor<T> =
-                Self::request_submission_height(network_id, &request_hash);
+            let request_submission_height: frame_system::pallet_prelude::BlockNumberFor<T> = if matches!(&request, OffchainRequest::Outgoing(OutgoingRequest::Transfer(transfer), _) if transfer.uses_legacy_master_contract_path())
+            {
+                crate::ReauthorizedValWithdrawals::<T>::get(request_hash)
+                    .and_then(|r| r.queued_at.try_into().ok())
+                    .unwrap_or_else(|| Self::request_submission_height(network_id, &request_hash))
+            } else if network_id == T::GetEthNetworkId::get()
+                && matches!(&request,OffchainRequest::Outgoing(r,_) if r.peer_change().is_some())
+            {
+                crate::ValPeerReboundAt::<T>::get(request_hash)
+                    .unwrap_or_else(|| Self::request_submission_height(network_id, &request_hash))
+            } else {
+                Self::request_submission_height(network_id, &request_hash)
+            };
             let number = frame_system::pallet_prelude::BlockNumberFor::<T>::from(
                 MAX_PENDING_TX_BLOCKS_PERIOD,
             );
@@ -1373,7 +1683,7 @@ impl<T: Config> Pallet<T> {
             {
                 continue;
             }
-            let handled_key = format!("eth-bridge-ocw::handled-request-{:?}", request_hash);
+            let handled_key = Self::handled_request_key(network_id, request_hash);
             let s_handled_request = StorageValueRef::persistent(handled_key.as_bytes());
             let height_opt = s_handled_request
                 .get::<frame_system::pallet_prelude::BlockNumberFor<T>>()
@@ -1398,7 +1708,13 @@ impl<T: Config> Pallet<T> {
             };
             if need_to_handle && confirmed {
                 let timepoint = request.timepoint();
-                let error = match Self::handle_offchain_request(request) {
+                let outcome = match request {
+                    OffchainRequest::Outgoing(_, _) => {
+                        Self::handle_outgoing_request(network_id, request_hash, finalized)
+                    }
+                    incoming => Self::handle_offchain_request(incoming),
+                };
+                let error = match outcome {
                     Ok(RequestHandling::WaitingForPeerDelay) => continue,
                     outcome => outcome.err(),
                 };

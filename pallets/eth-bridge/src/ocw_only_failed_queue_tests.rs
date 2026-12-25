@@ -1,4 +1,4 @@
-//! Exercise the actual secondary retry queue, not only SignedTransactionData::resend.
+//! Failed retry records may only reschedule the canonical producer.
 
 use super::*;
 fn activate() {
@@ -90,7 +90,7 @@ fn cache(call: RuntimeCall) {
 }
 
 #[test]
-fn ocw_only_failed_queue_preserves_malformed_and_wrong_calls_without_key_access() {
+fn ocw_only_failed_queue_discards_malformed_and_wrong_calls_without_key_access() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.register_extension(KeystoreExt::new(NoKeyAccess));
     ext.execute_with(|| {
@@ -135,10 +135,13 @@ fn ocw_only_failed_queue_preserves_malformed_and_wrong_calls_without_key_access(
         ];
         for call in calls {
             cache(call);
-            let before = state.failed_pending_txs().encode();
+            let cursor = crate::eth_scan_cursor_key(0);
+            let position = StorageValueRef::persistent(&cursor);
+            position.set(&200u64);
             let chain = sp_io::storage::root(sp_runtime::StateVersion::V1);
             EthBridge::handle_failed_transactions_queue();
-            assert_eq!(state.failed_pending_txs().encode(), before);
+            assert!(state.failed_pending_txs().is_empty());
+            assert_eq!(position.get::<u64>().unwrap(), Some(200));
             assert!(state.pending_txs().is_empty());
             assert!(state.pool_state.read().transactions.is_empty());
             assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), chain);
@@ -147,22 +150,41 @@ fn ocw_only_failed_queue_preserves_malformed_and_wrong_calls_without_key_access(
 }
 
 #[test]
-fn ocw_only_failed_queue_still_retries_valid_network_zero_import() {
+fn ocw_only_failed_queue_reschedules_valid_network_zero_import_for_receipt_validation() {
     let (mut ext, state) = ExtBuilder::default().build();
+    ext.register_extension(KeystoreExt::new(NoKeyAccess));
     ext.execute_with(|| {
         activate();
-        let call = wrap(import(0).encode());
-        cache(call.clone());
-        let before = state.failed_pending_txs().encode();
+        let key = crate::eth_scan_cursor_key(0);
+        let position = StorageValueRef::persistent(&key);
+        position.set(&200u64);
+        cache(wrap(import(0).encode()));
         EthBridge::handle_failed_transactions_queue();
-        assert_eq!(state.failed_pending_txs().encode(), before);
-        assert_eq!(state.pending_txs().len(), 1);
-        let transactions = state.pool_state.read().transactions.clone();
-        assert_eq!(transactions.len(), 1);
-        let submitted = TestExtrinsic::decode(&mut &transactions[0][..]).unwrap();
-        assert_eq!(submitted.function, call);
-        let signer = submitted.preamble.to_signed().unwrap().0;
-        assert!(crate::Peers::<Runtime>::get(0).contains(&signer));
+        assert!(state.failed_pending_txs().is_empty());
+        assert!(state.pending_txs().is_empty());
+        assert!(state.pool_state.read().transactions.is_empty());
+        assert_eq!(position.get::<u64>().unwrap(), Some(100));
+
+        for raw_cursor in [None, Some(&[1u8, 2, 3][..])] {
+            sp_io::offchain::local_storage_clear(sp_core::offchain::StorageKind::PERSISTENT, &key);
+            if let Some(raw) = raw_cursor {
+                sp_io::offchain::local_storage_set(
+                    sp_core::offchain::StorageKind::PERSISTENT,
+                    &key,
+                    raw,
+                );
+            }
+            cache(wrap(import(0).encode()));
+            EthBridge::handle_failed_transactions_queue();
+            assert_eq!(
+                sp_io::offchain::local_storage_get(
+                    sp_core::offchain::StorageKind::PERSISTENT,
+                    &key
+                )
+                .as_deref(),
+                raw_cursor
+            );
+        }
     });
 }
 
@@ -202,9 +224,22 @@ fn ocw_only_failed_queue_network_mismatch_rejects_before_any_key_access() {
         ];
         for call in calls {
             let before = sp_io::storage::root(sp_runtime::StateVersion::V1);
+            let RuntimeCall::Multisig(wrapped) = wrap(RuntimeCall::from(call.clone()).encode())
+            else {
+                unreachable!("wrap constructs the bridge multisig call");
+            };
+            let result = EthBridge::send_transaction(wrapped);
+            if matches!(call, crate::Call::<Runtime>::approve_request { .. }) {
+                assert!(matches!(result, Err(crate::Error::<Runtime>::Forbidden)));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(crate::Error::<Runtime>::UnknownNetwork)
+                ));
+            }
             assert!(matches!(
                 EthBridge::send_transaction(call),
-                Err(crate::Error::<Runtime>::UnknownNetwork)
+                Err(crate::Error::<Runtime>::Forbidden)
             ));
             assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), before);
             assert!(state.pool_state.read().transactions.is_empty());

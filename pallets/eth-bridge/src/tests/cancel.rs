@@ -30,7 +30,9 @@
 
 use super::mock::*;
 use super::{Assets, Error, EthBridge};
-use crate::contract::{functions, FUNCTIONS, RECEIVE_BY_ETHEREUM_ASSET_ADDRESS_ID};
+use crate::contract::{
+    eth_bridge_contract::functions::receive_by_sidechain_asset_id, functions, FUNCTIONS,
+};
 use crate::offchain::SignatureParams;
 use crate::requests::{
     encode_outgoing_request_eth_call, AssetKind, IncomingAddToken, IncomingCancelOutgoingRequest,
@@ -89,7 +91,7 @@ fn failed_duplicate_withdrawal_cannot_refund_from_another_pending_reserve() {
         ));
         let (_, pending_hash) = last_outgoing_request(net).unwrap();
         let calldata = encode_outgoing_request_eth_call::<Runtime>(
-            *RECEIVE_BY_ETHEREUM_ASSET_ADDRESS_ID.get().unwrap(),
+            receive_by_sidechain_asset_id::function().short_signature(),
             &outgoing,
             hash,
         )
@@ -162,7 +164,7 @@ fn failed_duplicate_withdrawal_cannot_refund_from_another_pending_reserve() {
         // succeeded remotely, its exact original calldata remains retryable.
         assert_eq!(
             encode_outgoing_request_eth_call::<Runtime>(
-                *RECEIVE_BY_ETHEREUM_ASSET_ADDRESS_ID.get().unwrap(),
+                receive_by_sidechain_asset_id::function().short_signature(),
                 &outgoing,
                 hash
             )
@@ -209,7 +211,7 @@ fn should_fail_cancel_ready_outgoing_request_with_wrong_approvals() {
         )
         .unwrap();
         let tx_input = encode_outgoing_request_eth_call::<Runtime>(
-            *RECEIVE_BY_ETHEREUM_ASSET_ADDRESS_ID.get().unwrap(),
+            receive_by_sidechain_asset_id::function().short_signature(),
             &outgoing_req,
             outgoing_req_hash,
         )
@@ -278,7 +280,7 @@ fn should_fail_cancel_unfinished_outgoing_request() {
         )
         .unwrap();
         let tx_input = encode_outgoing_request_eth_call::<Runtime>(
-            *RECEIVE_BY_ETHEREUM_ASSET_ADDRESS_ID.get().unwrap(),
+            receive_by_sidechain_asset_id::function().short_signature(),
             &outgoing_req,
             outgoing_req_hash,
         )
@@ -755,7 +757,7 @@ fn retained_cancellation_unprepare_restores_withdrawal_without_new_admission() {
             RequestStatus::ApprovalsReady,
         );
         let tx_input = encode_outgoing_request_eth_call::<Runtime>(
-            *RECEIVE_BY_ETHEREUM_ASSET_ADDRESS_ID.get().unwrap(),
+            receive_by_sidechain_asset_id::function().short_signature(),
             &outgoing_request,
             outgoing_request_hash,
         )

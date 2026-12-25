@@ -635,6 +635,46 @@ impl<Address, Call, Signature, ExtensionV0, const MAX_CALL_SIZE: usize, Extensio
 // transactions by adding an extension to validate signatures, as they are currently validated in
 // the `Checkable` implementation for `Signed` transactions.
 
+/// An additional runtime-defined check on the signed extrinsic envelope.
+pub trait SignedExtrinsicCheck<Call, Signature> {
+	/// Check the outer signature's representation for the decoded call.
+	fn check(call: &Call, signature: &Signature) -> Result<(), TransactionValidityError>;
+}
+
+/// Opt-in Executive context for checking the envelope before ordinary signature verification.
+#[derive(Default)]
+pub struct WithSignedExtrinsicCheck<Context, Check>(Context, core::marker::PhantomData<Check>);
+
+impl<Address, Call, Signature, V0, Other, const N: usize, Context, Check>
+	Checkable<WithSignedExtrinsicCheck<Context, Check>>
+	for UncheckedExtrinsic<Address, Call, Signature, V0, Other, N>
+where
+	Self: Checkable<Context>,
+	Check: SignedExtrinsicCheck<Call, Signature>,
+{
+	type Checked = <Self as Checkable<Context>>::Checked;
+
+	fn check(
+		self,
+		context: &WithSignedExtrinsicCheck<Context, Check>,
+	) -> Result<Self::Checked, TransactionValidityError> {
+		if let Preamble::Signed(_, signature, _) = &self.preamble {
+			Check::check(&self.function, signature)?;
+		}
+		<Self as Checkable<Context>>::check(self, &context.0)
+	}
+
+	#[cfg(feature = "try-runtime")]
+	fn unchecked_into_checked_i_know_what_i_am_doing(
+		self,
+		context: &WithSignedExtrinsicCheck<Context, Check>,
+	) -> Result<Self::Checked, TransactionValidityError> {
+		<Self as Checkable<Context>>::unchecked_into_checked_i_know_what_i_am_doing(
+			self, &context.0,
+		)
+	}
+}
+
 impl<
 		LookupSource,
 		AccountId,

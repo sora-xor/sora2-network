@@ -49,6 +49,9 @@ use sp_runtime::traits::Keccak256;
 mod babe_config;
 mod bags_thresholds;
 mod bridge_multisig_filter;
+mod hashi_signature;
+mod liberland_history;
+mod liberland_signing;
 pub use bridge_multisig_filter::BridgeMultisigCallFilter;
 mod authorized_heartbeat_payment;
 /// Constant values used within the runtime.
@@ -469,7 +472,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("sora-substrate"),
     impl_name: Cow::Borrowed("sora-substrate"),
     authoring_version: 1,
-    spec_version: 143,
+    spec_version: 144,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 134,
@@ -1628,6 +1631,10 @@ where
 
         let address = account;
         let (call, extra, _) = raw_payload.deconstruct();
+        <hashi_signature::HashiSignatureCheck as generic::SignedExtrinsicCheck<_, _>>::check(
+            &call, &signature,
+        )
+        .ok()?;
         Some(UncheckedExtrinsic::new_signed(
             call, address, signature, extra,
         ))
@@ -2419,6 +2426,7 @@ impl pallet_mmr::Config for Runtime {
 }
 
 impl leaf_provider::Config for Runtime {
+    type DigestConsumer = liberland_signing::LiberlandSigning;
     type Hashing = Keccak256;
     type Hash = <Keccak256 as sp_runtime::traits::Hash>::Output;
     type Randomness = pallet_babe::RandomnessFromTwoEpochsAgo<Self>;
@@ -3095,6 +3103,7 @@ impl frame_support::traits::Contains<(SubNetworkId, u32)> for SubstrateResponseC
 }
 
 impl substrate_bridge_channel::inbound::Config for Runtime {
+    type DeliveryObserver = liberland_signing::LiberlandSigning;
     type Verifier = MultiVerifier;
     type MessageDispatch = incident_recovery_incoming::RecoverySubstrateMessageDispatch;
     type ResponseCapacity = SubstrateResponseCapacity;
@@ -3285,20 +3294,20 @@ mod bridge_surface_tests {
                 .get_dispatch_info()
                 .call_weight
             };
-            // The channel conservatively accounts for three admission/dispatch
-            // passes; its notifier component must grow for every bounded result.
-            for count in [1, 20, BridgeMaxMessagePayloadSize::get() as usize] {
+            let max_batch = BridgeMaxMessagesPerCommit::get() as usize;
+            let normal_limit = BlockWeights::get()
+                .get(frame_support::dispatch::DispatchClass::Normal)
+                .max_extrinsic
+                .unwrap();
+            // Charge every decoded result on each of the three admission and dispatch passes.
+            for count in [1, max_batch, BridgeMaxMessagePayloadSize::get() as usize] {
                 assert_eq!(
                     report_weight(count).saturating_sub(report_weight(0)),
                     refund.saturating_mul(3 * count as u64)
                 );
-                // Count the largest peer proof too: existing legitimate report
-                // batches must remain admissible after charging full refunds.
-                let normal_limit = BlockWeights::get()
-                    .get(frame_support::dispatch::DispatchClass::Normal)
-                    .max_extrinsic
-                    .unwrap();
-                assert!(report_weight(count).all_lte(normal_limit));
+                // The 20-message source batch fits. The 256-result wire envelope exceeds weight.
+                let fits = report_weight(count).all_lte(normal_limit);
+                assert_eq!(fits, count <= max_batch);
             }
         });
     }
@@ -3429,6 +3438,7 @@ parameter_types! {
 }
 
 impl bridge_data_signer::Config for Runtime {
+    type ApprovalGuard = liberland_signing::LiberlandSigning;
     type OutboundChannel = SubstrateBridgeOutboundChannel;
     type CallOrigin =
         dispatch::EnsureAccount<bridge_types::types::CallOriginOutput<SubNetworkId, H256, ()>>;
@@ -4086,7 +4096,10 @@ pub type CheckedExtrinsic = generic::CheckedExtrinsic<AccountId, RuntimeCall, Si
 pub type Executive = frame_executive::Executive<
     Runtime,
     Block,
-    frame_system::ChainContext<Runtime>,
+    generic::WithSignedExtrinsicCheck<
+        frame_system::ChainContext<Runtime>,
+        hashi_signature::HashiSignatureCheck,
+    >,
     pool_priority::UnsignedBelowGuardianHalt,
     AllPalletsWithSystem,
     (),
@@ -4474,6 +4487,12 @@ impl_runtime_apis! {
 
         fn get_asset_content_src(asset_id: AssetId) -> Option<ContentSource> {
             Assets::get_asset_content_src(&asset_id)
+        }
+    }
+
+    impl eth_bridge_runtime_api::EthBridgeSigningApi<Block, NetworkId, sp_core::H256, AccountId> for Runtime {
+        fn outgoing_approval_digest(network: NetworkId, request: sp_core::H256, peer: AccountId) -> Option<[u8; 32]> {
+            EthBridge::outgoing_approval_digest(network, request, &peer)
         }
     }
 

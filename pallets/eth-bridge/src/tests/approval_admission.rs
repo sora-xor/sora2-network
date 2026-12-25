@@ -329,3 +329,246 @@ fn peer_approvals_of_a_known_request_are_admitted_and_finalize_as_before() {
         );
     });
 }
+
+#[test]
+fn ambiguous_domains_reject_fresh_work_and_retained_requests_without_mutation() {
+    use crate::BridgeSignatureVersion;
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let net = ETH_NETWORK_ID;
+        let alice = get_account_id_from_seed::<sr25519::Public>("Alice");
+        let token = crate::EthAddress::repeat_byte(42);
+        let register = || {
+            EthBridge::add_sidechain_token(
+                RuntimeOrigin::root(),
+                token,
+                "TST".into(),
+                "Test Token".into(),
+                18,
+                net,
+            )
+        };
+        crate::BridgeSignatureVersions::<Runtime>::insert(net, BridgeSignatureVersion::V2);
+        frame_support::assert_storage_noop!(assert_err!(
+            register(),
+            Error::WeakLegacySigningDisabled
+        ));
+        crate::BridgeSignatureVersions::<Runtime>::insert(net, BridgeSignatureVersion::V3);
+        assert_ok!(register());
+        let (request, hash) = last_outgoing_request(net).unwrap();
+        crate::BridgeSignatureVersions::<Runtime>::insert(net, BridgeSignatureVersion::V2);
+        let (_, peer, seed) = &state.networks[&net].ocw_keypairs[0];
+        let (public, proof) = signature(&request, hash, seed);
+        frame_support::assert_storage_noop!({
+            assert_err!(
+                EthBridge::validate_outgoing_approval(&public, &hash, &proof, peer, net),
+                Error::WeakLegacySigningDisabled
+            );
+            frame_support::assert_err_ignore_postinfo!(
+                EthBridge::approve_request(
+                    RuntimeOrigin::signed(peer.clone()),
+                    public,
+                    hash,
+                    proof,
+                    net
+                ),
+                Error::WeakLegacySigningDisabled
+            );
+        });
+        crate::BridgeSignatureVersions::<Runtime>::insert(net, BridgeSignatureVersion::V3);
+        Assets::mint_to(&common::VAL, &alice, &alice, 1000).unwrap();
+        frame_support::assert_storage_noop!(assert_err!(
+            EthBridge::transfer_to_sidechain(
+                RuntimeOrigin::signed(alice),
+                common::VAL,
+                token,
+                100,
+                net
+            ),
+            Error::WeakLegacySigningDisabled
+        ));
+    });
+}
+
+#[test]
+fn ethereum_peer_changes_are_rejected_before_either_leg_is_prepared() {
+    let mut builder = ExtBuilder::new();
+    builder.add_network(vec![], None, Some(5), Default::default());
+    let (mut ext, state) = builder.build();
+    ext.execute_with(|| {
+        let net = ETH_NETWORK_ID;
+        let (_, peer, _) = &state.networks[&net].ocw_keypairs[0];
+        let address = crate::EthAddress::repeat_byte(42);
+        frame_support::assert_storage_noop!({
+            assert_err!(
+                EthBridge::add_peer(
+                    RuntimeOrigin::root(),
+                    AccountId::new([77; 32]),
+                    address,
+                    net
+                ),
+                Error::WeakLegacySigningDisabled
+            );
+            assert_err!(
+                EthBridge::remove_peer(RuntimeOrigin::root(), peer.clone(), Some(address), net),
+                Error::WeakLegacySigningDisabled
+            );
+        });
+    });
+}
+
+#[test]
+fn stored_approval_target_must_match_its_queue_key_and_network() {
+    let (mut ext, _) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let (mut request, hash) = pending_transfer();
+        crate::Requests::<Runtime>::insert(
+            ETH_NETWORK_ID,
+            hash,
+            OffchainRequest::Outgoing(request.clone(), H256::zero()),
+        );
+        assert!(matches!(
+            EthBridge::new_outgoing_approval_target(ETH_NETWORK_ID, hash),
+            Err(Error::UnknownRequest)
+        ));
+        let OutgoingRequest::Transfer(transfer) = &mut request else {
+            unreachable!()
+        };
+        transfer.network_id = ETH_NETWORK_ID + 1;
+        crate::Requests::<Runtime>::insert(
+            ETH_NETWORK_ID,
+            hash,
+            OffchainRequest::Outgoing(request, hash),
+        );
+        assert!(matches!(
+            EthBridge::new_outgoing_approval_target(ETH_NETWORK_ID, hash),
+            Err(Error::UnknownNetwork)
+        ));
+    });
+}
+
+#[test]
+fn mapped_owned_tokens_cannot_authorize_rounded_or_overflowing_amounts() {
+    let (mut ext, _) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let (request, _) = pending_transfer();
+        let OutgoingRequest::Transfer(mut transfer) = request else {
+            unreachable!()
+        };
+        assert_eq!(
+            crate::RegisteredAsset::<Runtime>::get(ETH_NETWORK_ID, transfer.asset_id),
+            Some(crate::AssetKind::SidechainOwned)
+        );
+        crate::SidechainAssetPrecision::<Runtime>::insert(ETH_NETWORK_ID, transfer.asset_id, 6);
+        transfer.amount = 1;
+        assert_err!(transfer.validate(), Error::NonZeroDust);
+        transfer.amount = 1_000_000_000_000;
+        assert_ok!(transfer.validate());
+        assert_eq!(transfer.sidechain_amount().unwrap(), (1, 0));
+        for (from, to) in [(0, 255), (255, 0)] {
+            assert!(matches!(
+                EthBridge::convert_precision(from, to, 1),
+                Err(Error::UnsupportedAssetPrecision)
+            ));
+        }
+    });
+}
+
+#[test]
+fn committed_owned_transfers_bind_the_minted_sora_id_and_rpc_rejects_domain_drift() {
+    use crate::requests::{CurrencyIdEncoded, OutgoingRequestEncoded};
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let net = ETH_NETWORK_ID;
+        let (request, hash) = pending_transfer();
+        let committed = crate::OutgoingSigningDigests::<Runtime>::get(net, hash).unwrap();
+        let asset_id: H256 = XOR.into();
+        let OutgoingRequestEncoded::Transfer(transfer) = request.to_eth_abi(hash).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(transfer.currency_id, CurrencyIdEncoded::AssetId(asset_id));
+        assert_eq!(eth::prepare_message(&transfer.raw).serialize(), committed);
+        let (_, peer, seed) = &state.networks[&net].ocw_keypairs[0];
+        let (key, proof) = signature(&request, hash, seed);
+        assert_ok!(EthBridge::validate_outgoing_approval(
+            &key, &hash, &proof, peer, net
+        ));
+
+        // An old request without a registration commitment keeps its original encoding.
+        crate::OutgoingSigningDigests::<Runtime>::remove(net, hash);
+        let OutgoingRequestEncoded::Transfer(legacy) = request.to_eth_abi(hash).unwrap() else {
+            unreachable!()
+        };
+        assert!(matches!(
+            legacy.currency_id,
+            CurrencyIdEncoded::TokenAddress(_)
+        ));
+        let (key, proof) = signature(&request, hash, seed);
+        assert_err!(
+            EthBridge::validate_outgoing_approval(&key, &hash, &proof, peer, net),
+            Error::RequestIsNotReady
+        );
+
+        crate::OutgoingSigningDigests::<Runtime>::insert(net, hash, committed);
+        assert_ok!(super::approve_request(&state, request.clone(), hash));
+        assert_eq!(
+            EthBridge::get_approved_requests(&[hash], Some(net))
+                .unwrap()
+                .len(),
+            1
+        );
+        let wrong_key = H256::repeat_byte(241);
+        crate::Requests::<Runtime>::insert(
+            net,
+            wrong_key,
+            OffchainRequest::Outgoing(request, hash),
+        );
+        crate::RequestStatuses::<Runtime>::insert(net, wrong_key, RequestStatus::ApprovalsReady);
+        for network in [Some(net), None] {
+            assert!(EthBridge::get_approved_requests(&[wrong_key], network)
+                .unwrap()
+                .is_empty());
+        }
+        crate::BridgeContractAddress::<Runtime>::insert(net, crate::EthAddress::repeat_byte(242));
+        for network in [Some(net), None] {
+            assert!(EthBridge::get_approved_requests(&[hash], network)
+                .unwrap()
+                .is_empty());
+        }
+    });
+}
+
+#[test]
+fn fresh_transfer_encoding_rejects_inconsistent_mappings() {
+    use crate::requests::{AssetKind, CurrencyIdEncoded, OutgoingRequestEncoded};
+    let (mut ext, _) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let net = ETH_NETWORK_ID;
+        let (request, hash) = pending_transfer();
+        let token = crate::RegisteredSidechainToken::<Runtime>::get(net, XOR).unwrap();
+        crate::RegisteredAsset::<Runtime>::insert(net, XOR, AssetKind::Sidechain);
+        let OutgoingRequestEncoded::Transfer(transfer) =
+            request.to_eth_abi_for_registration(hash).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(transfer.currency_id, CurrencyIdEncoded::TokenAddress(token));
+        crate::RegisteredSidechainAsset::<Runtime>::remove(net, token);
+        assert!(matches!(
+            request.to_eth_abi_for_registration(hash),
+            Err(Error::UnsupportedToken)
+        ));
+        crate::RegisteredAsset::<Runtime>::insert(net, XOR, AssetKind::Thischain);
+        assert!(matches!(
+            request.to_eth_abi_for_registration(hash),
+            Err(Error::UnsupportedToken)
+        ));
+        crate::RegisteredSidechainToken::<Runtime>::remove(net, XOR);
+        let OutgoingRequestEncoded::Transfer(transfer) =
+            request.to_eth_abi_for_registration(hash).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(transfer.currency_id, CurrencyIdEncoded::AssetId(XOR.into()));
+    });
+}

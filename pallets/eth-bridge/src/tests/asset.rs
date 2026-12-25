@@ -1164,7 +1164,7 @@ fn should_not_remove_asset_with_active_outgoing_transfer_request() {
 }
 
 #[test]
-fn should_remove_asset_after_outgoing_transfer_request_is_aborted() {
+fn pending_refund_cannot_release_the_sidechain_asset_mapping() {
     let (mut ext, state) = ExtBuilder::default().build();
 
     ext.execute_with(|| {
@@ -1186,18 +1186,20 @@ fn should_remove_asset_after_outgoing_transfer_request_is_aborted() {
         let request_hash = *EthBridge::requests_queue(net_id)
             .last()
             .expect("outgoing transfer request should be queued");
-        assert_ok!(EthBridge::abort_request(
-            RuntimeOrigin::signed(state.networks[&net_id].config.bridge_account_id.clone()),
-            request_hash,
-            Error::Cancelled.into(),
-            net_id,
-        ));
-        assert_ok!(EthBridge::remove_sidechain_asset(
-            RuntimeOrigin::root(),
-            XOR,
-            net_id,
-        ));
-        assert!(EthBridge::registered_asset(net_id, XOR).is_none());
+        assert_noop!(
+            EthBridge::abort_request(
+                RuntimeOrigin::signed(state.networks[&net_id].config.bridge_account_id.clone()),
+                request_hash,
+                Error::Cancelled.into(),
+                net_id,
+            ),
+            Error::PublicApprovalsRequireSettlement
+        );
+        assert_noop!(
+            EthBridge::remove_sidechain_asset(RuntimeOrigin::root(), XOR, net_id,),
+            Error::ActiveOutgoingTransferRequest
+        );
+        assert!(EthBridge::registered_asset(net_id, XOR).is_some());
     });
 }
 
@@ -1249,14 +1251,20 @@ fn should_not_remove_thischain_asset_with_active_outgoing_transfer_request() {
         let request_hash = *EthBridge::requests_queue(net_id)
             .last()
             .expect("outgoing transfer request should be queued");
-        assert_ok!(EthBridge::abort_request(
-            RuntimeOrigin::signed(state.networks[&net_id].config.bridge_account_id.clone()),
-            request_hash,
-            Error::Cancelled.into(),
-            net_id,
-        ));
-        assert_ok!(EthBridge::remove_thischain_asset(net_id, asset_id));
-        assert!(EthBridge::registered_asset(net_id, asset_id).is_none());
+        assert_noop!(
+            EthBridge::abort_request(
+                RuntimeOrigin::signed(state.networks[&net_id].config.bridge_account_id.clone()),
+                request_hash,
+                Error::Cancelled.into(),
+                net_id,
+            ),
+            Error::PublicApprovalsRequireSettlement
+        );
+        assert_err!(
+            EthBridge::remove_thischain_asset(net_id, asset_id),
+            Error::ActiveOutgoingTransferRequest
+        );
+        assert!(EthBridge::registered_asset(net_id, asset_id).is_some());
     });
 }
 

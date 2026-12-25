@@ -807,16 +807,6 @@ fn add_request_unchecked_capacity<T: Config>(
         bridge_status != BridgeStatus::Migrating || outgoing_req.is_allowed_during_migration(),
         Error::<T>::ContractIsInMigrationStage
     );
-    if outgoing_req.uses_weak_signature_domain() {
-        let is_eth_peer_request = matches!(
-            outgoing_req,
-            OutgoingRequest::AddPeer(_)
-                | OutgoingRequest::RemovePeer(_)
-                | OutgoingRequest::AddPeerCompat(_)
-                | OutgoingRequest::RemovePeerCompat(_)
-        ) && net_id == T::GetEthNetworkId::get();
-        ensure!(is_eth_peer_request, Error::<T>::WeakLegacySigningDisabled);
-    }
     if let OutgoingRequest::AddAsset(add_asset_request) = outgoing_req {
         ensure!(
             !Pallet::<T>::is_add_asset_request_pending(net_id, add_asset_request.asset_id),
@@ -840,7 +830,9 @@ fn add_request_unchecked_capacity<T: Config>(
         );
     }
     request.validate()?;
+    let digest = Pallet::<T>::registration_digest(outgoing_req, hash, can_resubmit)?;
     request.prepare()?;
+    crate::OutgoingSigningDigests::<T>::insert(net_id, hash, digest);
     Pallet::<T>::clear_request_signatures(net_id, &hash);
     Pallet::<T>::record_account_request(request.author(), net_id, hash);
     Requests::<T>::insert(net_id, &hash, request);
@@ -944,9 +936,10 @@ fn is_legacy_xor_request<T: Config>(
         OffchainRequest::Outgoing(OutgoingRequest::Transfer(request), _) => {
             request.asset_id == xor_asset_id
         }
-        OffchainRequest::Incoming(IncomingRequest::Transfer(request), _) => {
-            request.asset_id == xor_asset_id
-        }
+        OffchainRequest::Incoming(
+            IncomingRequest::Transfer(request) | IncomingRequest::DepositLog(request, _),
+            _,
+        ) => request.asset_id == xor_asset_id,
         OffchainRequest::Outgoing(OutgoingRequest::AddAsset(request), _) => {
             request.asset_id == xor_asset_id
         }

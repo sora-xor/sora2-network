@@ -7,7 +7,7 @@
 use super::mock::*;
 use crate::requests::{IncomingRequestKind, IncomingTransactionRequestKind, RequestStatus};
 use crate::tests::{last_outgoing_request, Assets, ETH_NETWORK_ID};
-use crate::types::{Log, TransactionReceipt};
+use crate::types::Log;
 use crate::{
     types, AssetConfig, EthAddress, STORAGE_OUTGOING_APPROVAL_DELAY_START_KEY,
     ZERO_APPROVAL_OUTGOING_RETRY_PERIOD,
@@ -303,16 +303,13 @@ fn outgoing_delay_does_not_hold_incoming_requests() {
         ])
         .into();
         log.removed = Some(false);
-        state.push_response(TransactionReceipt {
-            transaction_hash: types::H256(tx_hash.0),
-            block_number: Some(0u64.into()),
-            to: Some(types::H160(
-                crate::BridgeContractAddress::<Runtime>::get(net_id).0,
-            )),
-            logs: vec![log],
-            status: Some(1u64.into()),
-            ..Default::default()
-        });
+        log.address = types::H160(crate::BridgeContractAddress::<Runtime>::get(net_id).0);
+        log.transaction_hash = Some(types::H256(tx_hash.0));
+        log.transaction_index = Some(0.into());
+        log.block_hash = Some(types::H256::repeat_byte(1));
+        log.block_number = Some(0.into());
+        log.log_index = Some(0.into());
+        state.push_response(receipt_for_log(&log));
         state.run_next_offchain_and_dispatch_txs();
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, tx_hash),

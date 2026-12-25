@@ -34,6 +34,7 @@ impl Randomness<H256, u64> for TestRandomness {
 }
 
 impl crate::Config for Test {
+    type DigestConsumer = ();
     type Hash = H256;
     type Hashing = Keccak256;
     type Randomness = TestRandomness;

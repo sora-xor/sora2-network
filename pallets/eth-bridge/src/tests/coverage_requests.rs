@@ -77,6 +77,18 @@ fn contract_argument_helpers_keep_signature_columns_in_order() {
             v: 28,
         },
     ];
+    let raw = signatures
+        .iter()
+        .cloned()
+        .map(|mut sig| {
+            sig.v -= 27;
+            sig
+        })
+        .collect();
+    assert_eq!(
+        signature_params_to_tokens(raw),
+        signature_params_to_tokens(signatures.clone())
+    );
     assert_eq!(
         signature_params_to_tokens(signatures),
         vec![
@@ -131,6 +143,19 @@ fn load_requests_preserve_sidechain_hashes_and_validate_completion_state() {
                 IncomingTransactionRequestKind::Transfer,
                 0,
             ));
+        let LoadIncomingRequest::Transaction(old) = &transaction else {
+            unreachable!()
+        };
+        let historical = (0u8, old).encode();
+        assert_eq!(transaction.encode(), historical);
+        assert_eq!(
+            LoadIncomingRequest::decode(&mut &historical[..]),
+            Ok(transaction.clone())
+        );
+        assert_eq!(
+            LoadIncomingRequest::PeerChange(old.clone(), hash).encode(),
+            (2u8, old, hash).encode()
+        );
         transaction.set_hash(H256::repeat_byte(0x99));
         assert_eq!(transaction.hash(), hash);
         assert_eq!(transaction.author(), &author);
@@ -147,6 +172,11 @@ fn load_requests_preserve_sidechain_hashes_and_validate_completion_state() {
             timepoint(),
             IncomingMetaRequestKind::MarkAsDone,
             0,
+        );
+        let historical = (1u8, &meta, hash).encode();
+        assert_eq!(
+            LoadIncomingRequest::<Runtime>::decode(&mut &historical[..]),
+            Ok(LoadIncomingRequest::Meta(meta.clone(), hash))
         );
         let load = OffchainRequest::load_incoming_meta(meta);
         assert!(load.is_load_incoming());
@@ -229,9 +259,43 @@ fn contract_migration_requires_prepare_and_pending_signature_version() {
             new_signature_version: BridgeSignatureVersion::V3,
         };
         assert_ok!(outgoing.validate());
-        assert_ok!(outgoing.prepare(()));
-        assert_ok!(outgoing.cancel());
-        assert_ok!(outgoing.finalize());
+        let operation = OffchainRequest::from(outgoing.clone()).hash();
+        let other_operation = H256::repeat_byte(0x92);
+        assert_ok!(outgoing.prepare(operation));
+        assert_err!(
+            outgoing.prepare(other_operation),
+            Error::ContractIsAlreadyInMigrationStage
+        );
+        assert_err!(
+            outgoing.cancel(other_operation),
+            Error::ContractIsNotInMigrationStage
+        );
+        assert_ok!(outgoing.cancel(operation));
+        assert_eq!(crate::PendingMigrationTarget::<Runtime>::get(0), None);
+        assert_ok!(outgoing.prepare(operation));
+        assert_err!(
+            outgoing.finalize(other_operation),
+            Error::ContractIsNotInMigrationStage
+        );
+        assert_ok!(outgoing.finalize(operation));
+        assert_err!(
+            outgoing.cancel(operation),
+            Error::PublicApprovalsRequireSettlement
+        );
+        let mut wrong_destination = incoming.clone();
+        wrong_destination.new_contract_address = EthAddress::repeat_byte(0xfc);
+        assert_noop!(
+            wrong_destination.finalize(),
+            Error::ContractIsNotInMigrationStage
+        );
+        let new_request = OutgoingMigrate {
+            new_contract_address: wrong_destination.new_contract_address,
+            ..outgoing.clone()
+        };
+        assert_err!(
+            new_request.prepare(other_operation),
+            Error::ContractIsAlreadyInMigrationStage
+        );
         assert_eq!(
             crate::PendingBridgeSignatureVersions::<Runtime>::get(0),
             Some(BridgeSignatureVersion::V3)
@@ -245,6 +309,7 @@ fn contract_migration_requires_prepare_and_pending_signature_version() {
             new_contract
         );
         assert_eq!(incoming.finalize(), Ok(hash));
+        assert_eq!(crate::PendingMigrationTarget::<Runtime>::get(0), None);
         assert_eq!(
             crate::BridgeContractAddress::<Runtime>::get(0),
             new_contract
@@ -263,6 +328,13 @@ fn contract_migration_requires_prepare_and_pending_signature_version() {
         );
         assert_err!(incoming.prepare(), Error::ContractIsNotInMigrationStage);
         assert_err!(outgoing.validate(), Error::ContractIsNotInMigrationStage);
+        let mut stale = incoming.clone();
+        stale.new_contract_address = EthAddress::repeat_byte(0xfe);
+        assert_err!(stale.finalize(), Error::ContractIsNotInMigrationStage);
+        assert_eq!(
+            crate::BridgeContractAddress::<Runtime>::get(0),
+            new_contract
+        );
         let mut unknown = incoming;
         unknown.network_id = 99;
         assert_err!(unknown.prepare(), Error::UnknownNetwork);
@@ -380,6 +452,12 @@ fn migration_extrinsics_complete_handshake_and_preserve_nonce_on_rejection() {
             crate::BridgeStatuses::<Runtime>::get(0),
             Some(BridgeStatus::Migrating)
         );
+        for legacy in [BridgeSignatureVersion::V1, BridgeSignatureVersion::V2] {
+            frame_support::assert_storage_noop!(assert_err!(
+                EthBridge::migrate(RuntimeOrigin::root(), contract, vec![], 0, legacy),
+                Error::WeakLegacySigningDisabled
+            ));
+        }
         assert_ok!(EthBridge::migrate(
             RuntimeOrigin::root(),
             contract,
@@ -717,28 +795,59 @@ fn migration_contract_arguments_append_signature_arrays_without_changing_payload
         let migrate: OutgoingRequest<Runtime> = OutgoingMigrate {
             author: [3; 32].into(),
             new_contract_address: EthAddress::repeat_byte(0x93),
-            erc20_native_tokens: vec![],
+            erc20_native_tokens: vec![EthAddress::repeat_byte(0x94)],
             nonce: 3,
             network_id: 0,
             timepoint: timepoint(),
             new_signature_version: BridgeSignatureVersion::V3,
         }
         .into();
-        let prepare = prepare.to_eth_abi(tx_hash).unwrap();
-        let expected = vec![
-            Token::Address(crate::BridgeContractAddress::<Runtime>::get(0).0.into()),
-            Token::FixedBytes(tx_hash.0.to_vec()),
-        ];
-        assert_eq!(prepare.input_tokens(None), expected);
-        let mut expected_with_signatures = expected;
-        expected_with_signatures.extend(vec![Token::Array(vec![]); 3]);
-        assert_eq!(prepare.input_tokens(Some(vec![])), expected_with_signatures);
-        let migrate = migrate.to_eth_abi(tx_hash).unwrap();
-        let expected = vec![Token::FixedBytes(tx_hash.0.to_vec())];
-        assert_eq!(migrate.input_tokens(None), expected);
-        let mut expected_with_signatures = expected;
-        expected_with_signatures.extend(vec![Token::Array(vec![]); 3]);
-        assert_eq!(migrate.input_tokens(Some(vec![])), expected_with_signatures);
+        let contract = crate::BridgeContractAddress::<Runtime>::get(0);
+        for version in [
+            BridgeSignatureVersion::V1,
+            BridgeSignatureVersion::V2,
+            BridgeSignatureVersion::V3,
+        ] {
+            crate::BridgeSignatureVersions::<Runtime>::insert(0, version);
+            let v3 = version == BridgeSignatureVersion::V3;
+            for (request, signature, mut arguments) in [
+                (
+                    &prepare,
+                    if v3 {
+                        "prepareForMigration(bytes32,uint8[],bytes32[],bytes32[])"
+                    } else {
+                        "prepareForMigration(address,bytes32,uint8[],bytes32[],bytes32[])"
+                    },
+                    vec![Token::FixedBytes(tx_hash.0.to_vec())],
+                ),
+                (
+                    &migrate,
+                    if v3 {
+                        "shutDownAndMigrate(bytes32,address,address[],uint8[],bytes32[],bytes32[])"
+                    } else {
+                        "shutDownAndMigrate(address,bytes32,address,address[],uint8[],bytes32[],bytes32[])"
+                    },
+                    vec![
+                        Token::FixedBytes(tx_hash.0.to_vec()),
+                        Token::Address([0x93; 20].into()),
+                        Token::Array(vec![Token::Address([0x94; 20].into())]),
+                    ],
+                ),
+            ] {
+                if !v3 {
+                    arguments.insert(0, Token::Address(contract.0.into()));
+                }
+                let encoded = request.to_eth_abi(tx_hash).unwrap();
+                assert_eq!(encoded.input_tokens(None), arguments);
+                arguments.extend(vec![Token::Array(vec![]); 3]);
+                let function = encoded.main_bridge_function();
+                let selector = function.short_signature();
+                assert_eq!(selector.as_slice(), &sp_io::hashing::keccak_256(signature.as_bytes())[..4]);
+                let calldata = encode_outgoing_request_eth_call::<Runtime>(selector, request, tx_hash).unwrap();
+                assert_eq!(&calldata[..4], &selector);
+                assert_eq!(function.decode_input(&calldata[4..]).unwrap(), arguments);
+            }
+        }
     });
 }
 
@@ -931,6 +1040,12 @@ fn asset_token_and_peer_call_arguments_keep_signature_tail_and_metadata() {
         let address = EthAddress::repeat_byte(0xb2);
         let hash = H256::repeat_byte(0xb3);
         let sidechain_asset: H256 = common::PSWAP.into();
+        assert_ok!(super::mock::Assets::update_info(
+            super::mock::RuntimeOrigin::root(),
+            common::PSWAP,
+            Some(common::AssetSymbol(b"PSWAP".to_vec())),
+            Some(common::AssetName(b"Polkaswap".to_vec()))
+        ));
         let cases: Vec<(OutgoingRequest<Runtime>, Vec<Token>)> = vec![
             (
                 OutgoingAddAsset {
@@ -942,10 +1057,11 @@ fn asset_token_and_peer_call_arguments_keep_signature_tail_and_metadata() {
                 }
                 .into(),
                 vec![
-                    Token::String("T".into()),
-                    Token::String("T".into()),
+                    Token::String("Polkaswap".into()),
+                    Token::String("PSWAP".into()),
                     Token::Uint(18u64.into()),
                     Token::FixedBytes(sidechain_asset.0.to_vec()),
+                    Token::FixedBytes(hash.0.to_vec()),
                 ],
             ),
             (
@@ -965,6 +1081,7 @@ fn asset_token_and_peer_call_arguments_keep_signature_tail_and_metadata() {
                     Token::String("USD".into()),
                     Token::String("Dollar".into()),
                     Token::Uint(6u64.into()),
+                    Token::FixedBytes(hash.0.to_vec()),
                 ],
             ),
             (
@@ -999,7 +1116,15 @@ fn asset_token_and_peer_call_arguments_keep_signature_tail_and_metadata() {
                 ],
             ),
         ];
-        for (request, expected) in cases {
+        use crate::contract::eth_bridge_contract::functions as abi;
+        let functions = [
+            abi::add_new_sidechain_token::function(),
+            abi::add_eth_native_token::function(),
+            abi::add_peer_by_peer::function(),
+            abi::remove_peer_by_peer::function(),
+        ];
+        let methods = crate::contract::functions();
+        for ((request, expected), function) in cases.into_iter().zip(functions) {
             let offchain = OffchainRequest::outgoing(request.clone());
             assert_eq!(offchain.timepoint(), timepoint());
             assert_eq!(offchain.author(), &author);
@@ -1008,6 +1133,18 @@ fn asset_token_and_peer_call_arguments_keep_signature_tail_and_metadata() {
             let mut signed = expected;
             signed.extend(vec![Token::Array(vec![]); 3]);
             assert_eq!(encoded.input_tokens(Some(vec![])), signed);
+            let calldata = function
+                .encode_input(&encoded.input_tokens(Some(vec![])))
+                .unwrap();
+            let args = function.decode_input(&calldata[4..]).unwrap();
+            assert_eq!(args, signed);
+            assert_eq!(
+                parse_hash_from_call::<Runtime>(
+                    args,
+                    methods[&function.short_signature()].tx_hash_arg_pos
+                ),
+                Ok(hash)
+            );
         }
     });
 }
@@ -1349,22 +1486,34 @@ fn receipt_cancellation_preserves_signed_peer_addition_and_its_reference() {
             hash,
             std::collections::BTreeSet::from([author.clone()]),
         );
+        let proof = crate::offchain::SignatureParams {
+            r: [1; 32],
+            s: [2; 32],
+            v: 0,
+        };
         crate::RequestApprovals::<Runtime>::insert(
             0,
             hash,
-            std::collections::BTreeSet::from([crate::offchain::SignatureParams {
-                r: [1; 32],
-                s: [2; 32],
-                v: 27,
-            }]),
+            std::collections::BTreeSet::from([
+                proof.clone(),
+                crate::offchain::SignatureParams { v: 27, ..proof },
+            ]),
         );
         crate::contract::FUNCTIONS.get_or_init(crate::contract::functions);
+        let remove = *crate::contract::REMOVE_PEER_BY_PEER_ID.get().unwrap();
+        assert_eq!(
+            encode_outgoing_request_eth_call::<Runtime>(remove, &outgoing, hash),
+            Err(Error::UnknownMethodId)
+        );
         let tx_input = encode_outgoing_request_eth_call::<Runtime>(
             *crate::contract::ADD_PEER_BY_PEER_ID.get().unwrap(),
             &outgoing,
             hash,
         )
         .unwrap();
+        let addition = crate::contract::ADD_PEER_BY_PEER_FN.get().unwrap();
+        let columns = addition.decode_input(&tx_input[4..]).unwrap();
+        assert_eq!(columns[2], Token::Array(vec![Token::Uint(27u64.into())]));
         let initial_hash = H256::repeat_byte(0xc7);
         let incoming: IncomingRequest<Runtime> = IncomingCancelOutgoingRequest {
             outgoing_request: outgoing,
@@ -1393,7 +1542,7 @@ fn receipt_cancellation_preserves_signed_peer_addition_and_its_reference() {
         assert_eq!(crate::PendingPeer::<Runtime>::get(0), Some(peer.clone()));
         assert_eq!(System::consumers(&peer), 1);
         assert_eq!(crate::RequestApprovers::<Runtime>::get(0, hash).len(), 1);
-        assert_eq!(crate::RequestApprovals::<Runtime>::get(0, hash).len(), 1);
+        assert_eq!(crate::RequestApprovals::<Runtime>::get(0, hash).len(), 2);
         let done: IncomingRequest<Runtime> =
             IncomingRequest::MarkAsDone(IncomingMarkAsDoneRequest {
                 outgoing_request_hash: hash,
@@ -1965,12 +2114,10 @@ fn peer_requests_reject_inconsistent_membership_and_missing_account_references()
             ),
             Error::UnknownPeerId
         );
-        assert_ok!(EthBridge::remove_peer(
-            RuntimeOrigin::root(),
-            existing,
-            Some(address),
-            0
-        ));
+        assert_err!(
+            EthBridge::remove_peer(RuntimeOrigin::root(), existing, Some(address), 0),
+            Error::WeakLegacySigningDisabled
+        );
     });
 }
 
@@ -2037,13 +2184,13 @@ fn incoming_peer_updates_enforce_capacity_and_multisig_consistency_on_other_netw
         crate::PendingPeer::<Runtime>::insert(1, &peer);
         main.removed = true;
         main.peer_account_id = None;
-        assert_eq!(main.finalize(), Ok(main.tx_hash));
+        assert_err!(main.finalize(), Error::UnknownPeerAddress);
         assert_eq!(
             System::consumers(&peer),
             1,
             "an unknown removed peer must not release another peer's reference"
         );
-        assert_eq!(crate::PendingPeer::<Runtime>::get(1), None);
+        assert_eq!(crate::PendingPeer::<Runtime>::get(1), Some(peer));
         let mut sync = EthPeersSync::default();
         sync.xor_ready();
         sync.bridge_ready();
@@ -2184,7 +2331,7 @@ fn approval_admission_rejects_waiting_peer_removals_and_retired_transfers() {
         crate::RequestStatuses::<Runtime>::insert(0, compat_hash, RequestStatus::Pending);
         assert_err!(
             EthBridge::validate_outgoing_approval(&public, &hash, &signature, &peer, 0),
-            Error::RequestIsNotReady
+            Error::WeakLegacySigningDisabled
         );
         crate::BridgeStatuses::<Runtime>::insert(0, BridgeStatus::Migrating);
         assert_err!(

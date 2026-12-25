@@ -7,7 +7,7 @@ use std::{fs::File, io::Read, path::Path};
 
 const MAX_BYTES: u64 = 64 * 1024;
 
-// This production feature is compiled for the network-0 deposit contract under spec 142.
+// The host rechecks this network-0 deposit contract and the reviewed runtime code.
 pub(crate) const MAINNET_DEPOSIT_CONTRACT: [u8; 20] = [
     0x31, 0x34, 0x16, 0x87, 0x0a, 0x4d, 0xa6, 0xf1, 0x25, 0x05, 0xa5, 0x50, 0xb6, 0x7b, 0xb7, 0x3c,
     0x8e, 0x21, 0xd5, 0xd3,
@@ -92,6 +92,16 @@ mod tests {
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let digest = H256::from(sp_io::hashing::sha2_256(&bytes));
         assert!(decode(&bytes, digest, genesis, code, Some(contract.as_bytes())).is_ok());
+        let candidate =
+            Some(H256::from_str(crate::bridge_local_quarantine::SPEC_144_CODE).unwrap());
+        assert!(decode(
+            &bytes,
+            digest,
+            genesis,
+            candidate,
+            Some(contract.as_bytes())
+        )
+        .is_ok());
         let mut follow = manifest.clone();
         follow["format"] = serde_json::json!("eth-deposit-priority-follow-v1");
         let decode_follow = |doc: &serde_json::Value| {
@@ -110,6 +120,16 @@ mod tests {
         }
         follow["blocks"] = serde_json::json!([]);
         assert!(decode_follow(&follow).is_ok());
+        let continuous = serde_json::to_vec(&follow).unwrap();
+        let pin = H256::from(sp_io::hashing::sha2_256(&continuous));
+        assert!(decode(
+            &continuous,
+            pin,
+            genesis,
+            candidate,
+            Some(contract.as_bytes())
+        )
+        .is_ok());
         follow["format"] = manifest["format"].clone();
         assert!(decode_follow(&follow).is_err());
         for (pin, chain, runtime, addr) in [

@@ -46,6 +46,34 @@ fn submitted_withdrawals(state: &State) -> Vec<H256> {
 }
 
 #[test]
+fn priority_turns_never_seed_or_advance_the_withdrawal_backfill() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let mut marker = StorageValueRef::persistent(crate::STORAGE_PRIORITY_LEASE_ACTIVE_KEY);
+        marker.set(&true);
+        for _ in 0..16 {
+            assert!(!EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 500, 1000));
+        }
+        assert!(state.http_requests().is_empty());
+
+        marker.clear();
+        // The real cursor starts at 50. Only its ordinary turns count toward a page.
+        assert!(!EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 50, 1000));
+        marker.set(&true);
+        for _ in 0..16 {
+            assert!(!EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 700, 1000));
+        }
+        marker.clear();
+        for _ in 0..6 {
+            assert!(!EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 51, 1000));
+        }
+        push_global_json_rpc_response(Vec::<Log>::new());
+        assert!(EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 51, 1000));
+        assert_eq!(history_ranges(&state), vec![(0, 49)]);
+    });
+}
+
+#[test]
 fn worker_backfills_missed_withdrawal_through_multisig_without_rewinding_live_scan() {
     let mut builder = ExtBuilder::new();
     builder.add_network(vec![], None, Some(1), H160::repeat_byte(9));
@@ -141,6 +169,221 @@ fn historical_scan_resumes_between_withdrawals_in_the_same_block() {
 
         // The second query included genesis and exhausted the remaining logs.
         for _ in 0..16 {
+            assert!(!EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 1000, 2000));
+        }
+    });
+}
+
+#[test]
+fn historical_scan_revisits_a_block_if_its_resume_hash_changes_or_is_missing() {
+    for legacy in [false, true] {
+        let (mut ext, state) = ExtBuilder::default().build();
+        let hash = ext.execute_with(|| {
+            let hash = store_ready_transfer(9);
+            let irrelevant = withdrawal_log(H256::repeat_byte(0xb4));
+            let logs: Vec<_> = (0u64..10)
+                .map(|i| Log {
+                    log_index: Some(i.into()),
+                    ..irrelevant.clone()
+                })
+                .collect();
+            push_global_json_rpc_response(logs);
+            run_history_slot(8, 100);
+            assert!(submitted_withdrawals(&state).is_empty());
+            hash
+        });
+        ext.execute_with(|| {
+            let mut replacement = withdrawal_log(hash);
+            if legacy {
+                let contract = EthBridge::bridge_contract_address(ETH_NETWORK_ID);
+                let key = format!(
+                    "eth-bridge-ocw::withdrawal-backfill-v1-{ETH_NETWORK_ID:?}-{contract:x}:resume"
+                );
+                StorageValueRef::persistent(key.as_bytes()).clear();
+            } else {
+                replacement.block_hash = Some(crate::types::H256::repeat_byte(0x44));
+            }
+            replacement.log_index = Some(8.into());
+            push_global_json_rpc_response(vec![replacement.clone()]);
+            push_global_json_rpc_response(receipt(&replacement));
+            run_history_slot(1000, 2000);
+            assert_eq!(history_ranges(&state), [(0, 7), (0, 5)]);
+            assert_eq!(submitted_withdrawals(&state), vec![hash]);
+        });
+    }
+}
+
+#[test]
+fn discovery_recovers_damaged_wire_fields_from_the_canonical_receipt_before_importing() {
+    for field in ["data", "topics", "address"] {
+        let (mut ext, state) = ExtBuilder::default().build();
+        ext.execute_with(|| {
+            let hash = store_ready_transfer(7);
+            let valid = withdrawal_log(hash);
+            let mut malformed = valid.clone();
+            malformed.log_index = Some(12.into());
+            malformed.data.0.truncate(31);
+            let mut wire = json!(&malformed);
+            wire[field] = if field == "topics" {
+                json!(["0xzz"])
+            } else {
+                json!({"bad":"field"})
+            };
+            let mut mined = receipt(&valid);
+            mined.logs.push(malformed);
+            push_global_json_rpc_response(vec![wire, json!(&valid)]);
+            push_global_json_rpc_response(json!({
+                "number": valid.block_number, "hash": valid.block_hash,
+                "transactions": [H256::zero(),H256::zero(),H256::zero(),valid.transaction_hash]
+            }));
+            push_global_json_rpc_response(&mined);
+            push_global_json_rpc_response(mined);
+            run_history_slot(8, 100);
+            assert_eq!(submitted_withdrawals(&state), vec![hash]);
+            let methods: Vec<_> = state
+                .http_requests()
+                .into_iter()
+                .map(|rpc| rpc["method"].clone())
+                .collect();
+            assert_eq!(
+                methods,
+                [
+                    "eth_getLogs",
+                    "eth_getBlockByNumber",
+                    "eth_getTransactionReceipt",
+                    "eth_getTransactionReceipt"
+                ]
+            );
+        });
+    }
+}
+
+#[test]
+fn discovery_restores_a_valid_withdrawal_and_strict_val_rpc_never_repairs_evidence() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let hash = store_ready_transfer(17);
+        let log = withdrawal_log(hash);
+        let mut wire = json!(&log);
+        wire["data"] = json!("0xgg");
+        push_global_json_rpc_response(vec![wire]);
+        push_global_json_rpc_response(json!({
+            "number": log.block_number, "hash": log.block_hash,
+            "transactions": [H256::zero(),H256::zero(),H256::zero(),log.transaction_hash]
+        }));
+        push_global_json_rpc_response(receipt(&log));
+        push_global_json_rpc_response(receipt(&log));
+        run_history_slot(8, 100);
+        assert_eq!(submitted_withdrawals(&state), vec![hash]);
+
+        let (_, _, mint, _, _) = super::val_mint_import::authorized_mint();
+        let mut broken = json!(&mint);
+        broken["data"] = json!("0xgg");
+        push_global_json_rpc_response(vec![broken]);
+        let height = mint.block_number.unwrap().as_u64();
+        assert!(EthBridge::load_val_mint_logs(ETH_NETWORK_ID, height, height).is_err());
+        assert_eq!(state.http_requests().len(), 5);
+    });
+}
+
+#[test]
+fn discovery_keeps_unanchored_conflicting_and_over_budget_responses_retryable() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let hash = store_ready_transfer(7);
+        let valid = withdrawal_log(hash);
+        let mut damaged = json!(&valid);
+        damaged["data"] = json!("invalid hex");
+        let mut missing = damaged.clone();
+        missing["blockHash"] = json!(null);
+        push_global_json_rpc_response(vec![missing, json!(&valid)]);
+        run_history_slot(8, 100);
+        assert_eq!(state.http_requests().len(), 1);
+        push_global_json_rpc_response(vec![damaged.clone(), json!(&valid)]);
+        push_global_json_rpc_response(json!({
+            "number": valid.block_number, "hash": valid.block_hash,
+            "transactions": [H256::zero(),H256::zero(),H256::zero(),H256::zero()]
+        }));
+        run_history_slot(8, 100);
+        assert_eq!(state.http_requests().len(), 3);
+        let mut wrong_address = damaged.clone();
+        wrong_address["address"] = json!(H160::repeat_byte(0x73));
+        push_global_json_rpc_response(vec![wrong_address, json!(&valid)]);
+        push_global_json_rpc_response(json!({
+            "number": valid.block_number, "hash": valid.block_hash,
+            "transactions": [H256::zero(),H256::zero(),H256::zero(),valid.transaction_hash]
+        }));
+        push_global_json_rpc_response(receipt(&valid));
+        run_history_slot(8, 100);
+        assert_eq!(state.http_requests().len(), 6);
+        push_global_json_rpc_response(vec![damaged; 5]);
+        run_history_slot(8, 100);
+        assert_eq!(state.http_requests().len(), 7);
+        assert!(submitted_withdrawals(&state).is_empty());
+        assert_eq!(history_ranges(&state), [(0, 7); 4]);
+        push_global_json_rpc_response(vec![valid.clone()]);
+        push_global_json_rpc_response(receipt(&valid));
+        run_history_slot(8, 100);
+        assert_eq!(submitted_withdrawals(&state), vec![hash]);
+    });
+}
+
+#[test]
+fn historical_mixed_page_advances_past_bad_events_and_retries_conflicting_evidence() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    let (hash, page, payout) = ext.execute_with(|| {
+        let hash = store_ready_transfer(7);
+        let payout = withdrawal_log(hash);
+        let mut short = payout.clone();
+        short.log_index = Some(12.into());
+        short.data.0.truncate(31);
+        let mut indexed = payout.clone();
+        indexed.log_index = Some(13.into());
+        indexed.topics.push(crate::types::H256::zero());
+        let mut oversized = payout.clone();
+        oversized.log_index = Some(14.into());
+        oversized.transaction_index = Some((u64::from(u32::MAX) + 1).into());
+        let mut beyond_cursor = payout.clone();
+        beyond_cursor.log_index = Some(crate::types::U256::from(u64::MAX) + 1);
+        let mut removed = payout.clone();
+        removed.removed = Some(true);
+        let mut unrelated = payout.clone();
+        unrelated.address = crate::types::H160::repeat_byte(0x72);
+        let mut page = vec![
+            payout.clone(),
+            short,
+            indexed,
+            oversized,
+            beyond_cursor,
+            removed,
+            unrelated,
+        ];
+        // ABI-invalid events are ordinary mined EVM logs and consume no wire repairs.
+        for index in 20u64..80 {
+            let mut event = payout.clone();
+            event.log_index = Some(index.into());
+            event.data.0.clear();
+            page.push(event);
+        }
+        let mut conflict = payout.clone();
+        conflict.data.0.clear();
+        let mut inconsistent = page.clone();
+        inconsistent.push(conflict);
+        push_global_json_rpc_response(inconsistent);
+        run_history_slot(8, 100);
+        assert!(submitted_withdrawals(&state).is_empty());
+        assert_eq!(state.http_requests().len(), 1);
+        (hash, page, payout)
+    });
+    // A new invocation resumes the original page. Only the valid row needs a receipt.
+    ext.execute_with(|| {
+        push_global_json_rpc_response(page);
+        push_global_json_rpc_response(receipt(&payout));
+        run_history_slot(1000, 2000);
+        assert_eq!(submitted_withdrawals(&state), vec![hash]);
+        assert_eq!(history_ranges(&state), [(0, 7), (0, 7)]);
+        assert_eq!(state.http_requests().len(), 3);
+        for _ in 0..8 {
             assert!(!EthBridge::backfill_withdrawals(ETH_NETWORK_ID, 1000, 2000));
         }
     });

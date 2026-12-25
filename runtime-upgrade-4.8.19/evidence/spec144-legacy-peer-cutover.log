@@ -1,0 +1,11 @@
+
+running 3 tests
+test compat_gate_existing_readiness_holds_before_reading_authority_index ... COMPAT_RESULT {"authorityIndexRead":false,"blocks":21,"bothOperationSlotsBound":false,"case":"preexisting_readiness","cutoverUnreadable":true,"newSigningDigests":0,"pendingSubjectPreserved":true,"predecessorSpec":142,"readinessFlagsPreserved":true,"retainedApprovalsPerLeg":3,"retainedRecordsAndVotesUnchanged":true,"rotationPairBound":false,"status":"passed","successorSpec":144}
+ok
+test compat_gate_padded_approvals_bind ... COMPAT_RESULT {"authorityIndexRead":true,"blocks":22,"bothOperationSlotsBound":true,"case":"spec142_padded","cutoverUnreadable":false,"newSigningDigests":0,"pendingSubjectPreserved":true,"predecessorSpec":142,"readinessFlagsPreserved":true,"retainedApprovalsPerLeg":3,"retainedRecordsAndVotesUnchanged":true,"rotationPairBound":true,"status":"passed","successorSpec":144}
+ok
+test compat_gate_wrong_domain_is_held ... COMPAT_RESULT {"authorityIndexRead":true,"blocks":22,"bothOperationSlotsBound":false,"case":"wrong_domain","cutoverUnreadable":true,"newSigningDigests":0,"pendingSubjectPreserved":true,"predecessorSpec":142,"readinessFlagsPreserved":true,"retainedApprovalsPerLeg":3,"retainedRecordsAndVotesUnchanged":true,"rotationPairBound":false,"status":"passed","successorSpec":144}
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 206.02s
+

@@ -21,15 +21,14 @@ use traits::MultiCurrency;
 
 fn seed_existing_pswap_bridge_mapping() {
     use frame_support::StorageHasher;
-    // Fee tests start from an existing native-asset mapping. Registering PSWAP
-    // as a new foreign asset would give this fixture the wrong custody semantics.
+    // PSWAP is native-owned and has a registered ERC-20 wrapper.
     let token = H160::repeat_byte(2);
     let network = frame_support::Twox64Concat::hash(&0u32.encode());
     for (name, suffix, value) in [
         (
             b"RegisteredAsset".as_slice(),
             PSWAP.encode(),
-            eth_bridge::requests::AssetKind::Thischain.encode(),
+            eth_bridge::requests::AssetKind::SidechainOwned.encode(),
         ),
         (
             b"SidechainAssetPrecision".as_slice(),
@@ -54,7 +53,7 @@ fn seed_existing_pswap_bridge_mapping() {
     }
     assert_eq!(
         EthBridge::registered_asset(0, PSWAP),
-        Some(eth_bridge::requests::AssetKind::Thischain)
+        Some(eth_bridge::requests::AssetKind::SidechainOwned)
     );
     assert_eq!(EthBridge::registered_sidechain_token(0, PSWAP), Some(token));
     assert_eq!(EthBridge::registered_sidechain_asset(0, token), Some(PSWAP));
@@ -495,6 +494,106 @@ fn user_requested_load_remains_paid_without_identity_exemption() {
     });
 }
 
+// Exercise custody, canonical encoding and the registration-time commitment together.
+fn register_fee_test_transfer(sender: AccountId) -> (H256, [u8; 32]) {
+    System::inc_providers(&sender);
+    assert_ok!(Assets::update_balance(
+        RuntimeOrigin::root(),
+        sender.clone(),
+        PSWAP,
+        balance!(1) as i128
+    ));
+    assert_ok!(EthBridge::transfer_to_sidechain(
+        RuntimeOrigin::signed(sender),
+        PSWAP,
+        H160::repeat_byte(1),
+        balance!(1),
+        0
+    ));
+    let hash = *eth_bridge::RequestsQueue::<Runtime>::get(0).last().unwrap();
+    let outgoing = eth_bridge::Requests::<Runtime>::get(0, hash)
+        .unwrap()
+        .into_outgoing()
+        .unwrap()
+        .0;
+    let eth_bridge::requests::OutgoingRequestEncoded::Transfer(encoded) =
+        outgoing.to_eth_abi(hash).unwrap()
+    else {
+        panic!("transfer fixture")
+    };
+    let digest = common::eth::prepare_message(&encoded.raw).serialize();
+    assert_eq!(
+        eth_bridge::OutgoingSigningDigests::<Runtime>::get(0, hash),
+        Some(digest)
+    );
+    (hash, digest)
+}
+
+#[test]
+fn hashi_outer_ecdsa_representation_is_scoped_to_worker_calls() {
+    use crate::hashi_signature::HashiSignatureCheck;
+    use sp_runtime::generic::SignedExtrinsicCheck;
+    use sp_runtime::transaction_validity::InvalidTransaction;
+
+    ext().execute_with(|| {
+        let (_, id) = setup();
+        let (incoming, _, _) = incoming(&id, true, 83);
+        let timepoint = BridgeMultisig::sidechain_timepoint(10, 83);
+        let peer = sp_core::ecdsa::Pair::from_seed(&[77; 32]);
+        let canonical = Signature::Ecdsa(peer.sign(b"Hashi representation fixture"));
+        let invalid = |s, v| {
+            let mut bytes = [1; 65];
+            bytes[32..64].fill(s);
+            bytes[64] = v;
+            Signature::Ecdsa(sp_core::ecdsa::Signature::from_raw(bytes))
+        };
+        let noncanonical = [invalid(0xff, 0), invalid(1, 27), invalid(1, 2)];
+        let protected = [
+            RuntimeCall::EthBridge(eth_bridge::Call::approve_request {
+                ocw_public: peer.public(),
+                hash: H256::repeat_byte(83),
+                signature_params: eth_bridge::offchain::SignatureParams {
+                    r: [1; 32],
+                    s: [1; 32],
+                    v: 0,
+                },
+                network_id: 0,
+            }),
+            RuntimeCall::EthBridge(eth_bridge::Call::cancel_pending_multisig {
+                network_id: 0,
+                call_hash: [83; 32],
+                timepoint,
+            }),
+            multi(&id, &incoming, 83),
+            RuntimeCall::BridgeMultisig(bridge_multisig::Call::as_multi_threshold_1 {
+                id: id.clone(),
+                call: Box::new(incoming),
+                timepoint,
+            }),
+        ];
+        for call in &protected {
+            assert_ok!(HashiSignatureCheck::check(call, &canonical));
+            for signature in &noncanonical {
+                assert_eq!(
+                    HashiSignatureCheck::check(call, signature),
+                    Err(InvalidTransaction::BadProof.into())
+                );
+            }
+        }
+
+        let ordinary = RuntimeCall::System(frame_system::Call::remark { remark: vec![83] });
+        let public_bridge = RuntimeCall::EthBridge(eth_bridge::Call::finalize_approved_request {
+            network_id: 0,
+            hash: H256::repeat_byte(83),
+        });
+        for call in [&ordinary, &public_bridge, &multi(&id, &ordinary, 83)] {
+            for signature in &noncanonical {
+                assert_ok!(HashiSignatureCheck::check(call, signature));
+            }
+        }
+    });
+}
+
 #[test]
 fn zero_xor_outgoing_peer_approval_checks_real_signature_and_rejects_replay() {
     use sp_runtime::{traits::IdentifyAccount, MultiSigner};
@@ -505,12 +604,8 @@ fn zero_xor_outgoing_peer_approval_checks_real_signature_and_rejects_replay() {
         System::inc_providers(&who);
         eth_bridge::Peers::<Runtime>::insert(0,[who.clone(),AccountId::from([78;32])].into_iter().collect::<std::collections::BTreeSet<_>>());
         seed_existing_pswap_bridge_mapping();
-        let request=eth_bridge::requests::OutgoingRequest::Transfer(eth_bridge::requests::OutgoingTransfer::<Runtime> {from:AccountId::from([79;32]),to:H160::repeat_byte(1),asset_id:PSWAP,amount:balance!(1),nonce:0,network_id:0,timepoint:Default::default()});
-        let stored=eth_bridge::requests::OffchainRequest::outgoing(request.clone());let hash=stored.hash();
-        eth_bridge::Requests::<Runtime>::insert(0,hash,stored);
-        eth_bridge::RequestStatuses::<Runtime>::insert(0,hash,eth_bridge::requests::RequestStatus::Pending);
-        let eth_bridge::requests::OutgoingRequestEncoded::Transfer(encoded) = request.to_eth_abi(hash).unwrap() else { panic!("transfer fixture") };
-        let signature=peer.sign_prehashed(&common::eth::prepare_message(&encoded.raw).serialize());
+        let (hash, message) = register_fee_test_transfer(AccountId::from([79; 32]));
+        let signature=peer.sign_prehashed(&message);
         let mut r=[0;32];r.copy_from_slice(&signature.0[..32]);let mut s=[0;32];s.copy_from_slice(&signature.0[32..64]);
         let proof=eth_bridge::offchain::SignatureParams {r,s,v:signature.0[64]};
         let call=RuntimeCall::EthBridge(eth_bridge::Call::approve_request {ocw_public:peer.public(),hash,signature_params:proof.clone(),network_id:0});
@@ -520,6 +615,26 @@ fn zero_xor_outgoing_peer_approval_checks_real_signature_and_rejects_replay() {
             let signature=payload.using_encoded(|payload|peer.sign(payload));
             UncheckedExtrinsic::new_signed(call,who.clone(),Signature::Ecdsa(signature),extra)
         };
+        let mut malformed = transaction(call.clone());
+        let sp_runtime::generic::Preamble::Signed(_, outer_signature, _) = &mut malformed.preamble else {
+            panic!("expected the signed approval fixture");
+        };
+        *outer_signature = Signature::Ecdsa(sp_core::ecdsa::Signature::from_raw([0xff; 65]));
+        sp_io::storage::start_transaction();
+        let validity = Executive::validate_transaction(
+            sp_runtime::transaction_validity::TransactionSource::External,
+            malformed.clone(),
+            Default::default(),
+        );
+        assert_eq!(System::account_nonce(&who), 0);
+        sp_io::storage::rollback_transaction();
+        assert_eq!(validity, Err(sp_runtime::transaction_validity::InvalidTransaction::BadProof.into()));
+        assert_eq!(
+            Executive::apply_extrinsic(malformed),
+            Err(sp_runtime::transaction_validity::InvalidTransaction::BadProof.into())
+        );
+        assert_eq!(System::account_nonce(&who), 0);
+        assert!(eth_bridge::RequestApprovers::<Runtime>::get(0, hash).is_empty());
         let mut invalid_proof=proof;invalid_proof.r[0]^=1;
         let invalid=RuntimeCall::EthBridge(eth_bridge::Call::approve_request {ocw_public:peer.public(),hash,signature_params:invalid_proof,network_id:0});
         assert_eq!(Executive::apply_extrinsic(transaction(invalid)),Err(sp_runtime::transaction_validity::InvalidTransaction::Call.into()));
@@ -538,9 +653,7 @@ fn zero_xor_outgoing_peer_approval_checks_real_signature_and_rejects_replay() {
 
 #[test]
 fn outgoing_approval_retains_validation_weight_before_and_at_quorum() {
-    use eth_bridge::requests::{
-        AssetKind, OffchainRequest, OutgoingRequest, OutgoingTransfer, RequestStatus,
-    };
+    use eth_bridge::requests::RequestStatus;
     use sp_runtime::{traits::IdentifyAccount, MultiSigner};
 
     ext().execute_with(|| {
@@ -563,45 +676,9 @@ fn outgoing_approval_retains_validation_weight_before_and_at_quorum() {
         );
         assert!(EthBridge::pending_peer(0).is_none());
         seed_existing_pswap_bridge_mapping();
-        // Back a native-asset outgoing transfer so the second approval completes it.
-        let mut asset_key = frame_support::storage::storage_prefix(
-            b"EthBridge", b"RegisteredAsset",
-        ).to_vec();
-        asset_key.extend(<frame_support::Twox64Concat as frame_support::StorageHasher>::hash(
-            &0u32.encode(),
-        ));
-        asset_key.extend(PSWAP.encode());
-        sp_io::storage::set(&asset_key, &AssetKind::Thischain.encode());
-        assert_eq!(EthBridge::registered_asset(0, PSWAP), Some(AssetKind::Thischain));
-        let bridge = EthBridge::bridge_account(0).unwrap();
-        assert_ok!(Assets::update_balance(
-            RuntimeOrigin::root(), bridge.clone(), PSWAP, balance!(1) as i128
-        ));
-        assert_ok!(Assets::reserve(&PSWAP, &bridge, balance!(1)));
-        let request = OutgoingRequest::Transfer(OutgoingTransfer::<Runtime> {
-            from: AccountId::from([83; 32]),
-            to: H160::repeat_byte(1),
-            asset_id: PSWAP,
-            amount: balance!(1),
-            nonce: 0,
-            network_id: 0,
-            timepoint: Default::default(),
-        });
-        let stored = OffchainRequest::outgoing(request.clone());
-        let hash = stored.hash();
-        eth_bridge::Requests::<Runtime>::insert(0, hash, stored);
-        eth_bridge::RequestStatuses::<Runtime>::insert(0, hash, RequestStatus::Pending);
-        eth_bridge::RequestsQueue::<Runtime>::insert(0, vec![hash]);
-        let eth_bridge::requests::OutgoingRequestEncoded::Transfer(encoded) =
-            request.to_eth_abi(hash).unwrap()
-        else {
-            panic!("transfer fixture")
-        };
-
+        let (hash, message) = register_fee_test_transfer(AccountId::from([83; 32]));
         for (index, (peer, who)) in peers.iter().zip(&accounts).enumerate() {
-            let signature = peer.sign_prehashed(
-                &common::eth::prepare_message(&encoded.raw).serialize(),
-            );
+            let signature = peer.sign_prehashed(&message);
             let mut r = [0; 32];
             r.copy_from_slice(&signature.0[..32]);
             let mut s = [0; 32];
@@ -1881,8 +1958,8 @@ mod finalize_admission_regressions {
 
     fn finalize_admission_metadata() -> Weight {
         <Runtime as frame_system::Config>::DbWeight::get()
-            .reads(1)
-            .saturating_add(Weight::from_parts(0, 4096))
+            .reads(30)
+            .saturating_add(Weight::from_parts(0, 30 * 4096))
     }
 
     fn finalize_admission_expected_extra(bound: u64) -> Weight {
@@ -1891,6 +1968,7 @@ mod finalize_admission_regressions {
         let one_admission = <BridgeWeights as eth_bridge::weights::WeightInfo>::approve_request()
             .max(<BridgeWeights as eth_bridge::weights::WeightInfo>::approve_request_finalize())
             .saturating_add(metadata_and_message)
+            .saturating_add(bridge_types::recovery::completion_weight::<Runtime>(8))
             // Each admission now independently reconciles the live-domain
             // quorum. Retain maximum bounded crypto plus another complete
             // decode/ABI/hash envelope; the early rejection model stays small.
@@ -1903,6 +1981,8 @@ mod finalize_admission_regressions {
         one_admission
             .saturating_mul(2)
             .saturating_add(metadata_and_message)
+            // Local migration finalization also reads the reserved destination.
+            .saturating_add(finalize_admission_metadata())
     }
 
     fn finalize_admission_expected_dispatch(bound: u64, abi_bytes: u64) -> Weight {
@@ -1912,6 +1992,7 @@ mod finalize_admission_regressions {
             .saturating_add(EthBridge::approval_message_weight(abi_bytes))
             .saturating_add(BridgeMultisig::protocol_validation_weight())
             .saturating_add(finalize_admission_expected_extra(bound))
+            .saturating_add(bridge_types::recovery::completion_weight::<Runtime>(8))
     }
 
     fn finalize_admission_expected_declaration(bound: u64) -> Weight {
@@ -1923,6 +2004,7 @@ mod finalize_admission_regressions {
             .saturating_add(EthBridge::approval_message_weight(bound).saturating_mul(2))
             .saturating_add(BridgeMultisig::protocol_validation_weight())
             .saturating_add(finalize_admission_expected_extra(bound))
+            .saturating_add(bridge_types::recovery::completion_weight::<Runtime>(8))
             // This expectation is for RuntimeCall metadata, which adds the
             // generated retirement-origin guard to the pallet declaration.
             .saturating_add(crate::incident_recovery_origin::weight())
@@ -1979,7 +2061,7 @@ mod finalize_admission_regressions {
             EthBridge::bridge_signature_version(0),
             eth_bridge::BridgeSignatureVersion::V3
         );
-        let request = OutgoingRequest::Migrate(OutgoingMigrate::<Runtime> {
+        let migration = OutgoingMigrate::<Runtime> {
             author: who,
             new_contract_address: H160::repeat_byte(42),
             erc20_native_tokens: (0..tokens)
@@ -1989,18 +2071,16 @@ mod finalize_admission_regressions {
             network_id: 0,
             timepoint: Default::default(),
             new_signature_version: eth_bridge::BridgeSignatureVersion::V3,
-        });
-        let stored = OffchainRequest::outgoing(request.clone());
+        };
+        let stored = OffchainRequest::outgoing(OutgoingRequest::Migrate(migration.clone()));
         let hash = stored.hash();
+        // Retain the same destination reservation as a registered native migration.
+        assert_ok!(migration.prepare(hash));
         let bound = 2 * stored.encoded_size() as u64 + 1024;
         eth_bridge::Requests::<Runtime>::insert(0, hash, &stored);
         eth_bridge::RequestStatuses::<Runtime>::insert(0, hash, status);
         eth_bridge::RequestsQueue::<Runtime>::insert(0, vec![hash]);
-        let eth_bridge::requests::OutgoingRequestEncoded::Migrate(encoded) =
-            request.to_eth_abi(hash).unwrap()
-        else {
-            panic!("migration fixture")
-        };
+        let encoded = migration.to_eth_abi(hash).unwrap();
         let message = common::eth::prepare_message(&encoded.raw).serialize();
         let approvals: BTreeSet<_> = peers
             .iter()

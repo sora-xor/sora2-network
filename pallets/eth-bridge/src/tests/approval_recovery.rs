@@ -254,7 +254,7 @@ fn guarded_host_recovery_rejects_every_non_bridge_recovery_id() {
 
 #[test]
 fn production_approval_verification_preserves_message_key_and_account_binding() {
-    let payload = b"SORA Nexus bridge approval binding";
+    let payload = b"SORA v2 bridge approval binding";
     let secret = SecretKey::parse(&scalar(1)).unwrap();
     let (low, key) = EthBridge::sign_message(payload, &secret);
     let key = ecdsa::Public::from_raw(key.serialize_compressed());
@@ -263,11 +263,14 @@ fn production_approval_verification_preserves_message_key_and_account_binding() 
         PublicKey::from_secret_key(&SecretKey::parse(&scalar(2)).unwrap()).serialize_compressed(),
     );
     let wrong_author = MultiSigner::Ecdsa(wrong_key.clone()).into_account();
-    for mut proof in [low.clone(), high_s(&low)] {
+    for (mut proof, canonical) in [(low.clone(), true), (high_s(&low), false)] {
         for offset in [0, 27] {
             let raw_v = proof.v;
             proof.v += offset;
-            assert!(EthBridge::verify_message(payload, &proof, &key, &author));
+            assert_eq!(
+                EthBridge::verify_message(payload, &proof, &key, &author),
+                canonical
+            );
             assert!(!EthBridge::verify_message(
                 payload,
                 &proof,

@@ -33,7 +33,7 @@ use crate::requests::{AssetKind, OffchainRequest, OutgoingRequestEncoded, Reques
 use crate::util::iter_storage;
 use crate::{
     AssetIdOf, BridgeAccount, Config, Error, LoadToIncomingRequestHash, Pallet, RegisteredAsset,
-    RegisteredSidechainToken, RequestApprovals, RequestStatuses, Requests, SidechainAssetPrecision,
+    RegisteredSidechainToken, RequestApprovals, Requests, SidechainAssetPrecision,
 };
 use common::{AssetInfoProvider, BalancePrecision};
 use frame_support::sp_runtime::app_crypto::sp_core;
@@ -44,6 +44,24 @@ use sp_std::prelude::*;
 
 impl<T: Config> Pallet<T> {
     const ITEMS_LIMIT: usize = 50;
+
+    /// Derive exactly the bytes the peer's keystore may sign in this block's state.
+    pub fn outgoing_approval_digest(
+        network: T::NetworkId,
+        hash: H256,
+        peer: &T::AccountId,
+    ) -> Option<[u8; 32]> {
+        Self::ensure_peer(peer, network).ok()?;
+        let (request, _) = Self::new_outgoing_approval_target(network, hash).ok()?;
+        let (request, canonical_hash) = OffchainRequest::outgoing(request).into_outgoing()?;
+        if canonical_hash != hash {
+            return None;
+        }
+        let encoded = request.to_eth_abi(hash).ok()?;
+        Self::committed_approval_message(network, hash, encoded.as_raw())
+            .ok()
+            .map(|message| message.serialize())
+    }
 
     fn visible_request_status(network_id: T::NetworkId, hash: &H256) -> Option<RequestStatus> {
         let status = Self::request_status(network_id, hash)?;
@@ -152,68 +170,52 @@ impl<T: Config> Pallet<T> {
             .unwrap_or_default()
     }
 
+    fn approved_request(
+        network: T::NetworkId,
+        hash: H256,
+    ) -> Option<(OutgoingRequestEncoded, Vec<SignatureParams>)> {
+        if Self::visible_request_status(network, &hash)? != RequestStatus::ApprovalsReady {
+            return None;
+        }
+        let (request, stored_hash) = Requests::<T>::get(network, hash)?.into_outgoing()?;
+        if request.network_id() != network || stored_hash != hash {
+            return None;
+        }
+        // After the first V2 activation raw historical signatures remain queryable,
+        // while the executable export requires an authorization for the active domain.
+        if request.signs_val_master() && crate::ValMasterEpoch::<T>::get() != 0 {
+            request.ensure_val_master_actors().ok()?;
+            Self::ensure_val_approval_or_settlement(network, hash).ok()?;
+            Self::ensure_val_master_epoch(hash).ok()?;
+            crate::OutgoingSigningDigests::<T>::get(network, hash)?;
+        }
+        let encoded = request.to_eth_abi_for_settlement(hash).ok()?;
+        let approvals = Self::get_approvals(&[hash], Some(network)).ok()?.pop()?;
+        if request.signs_val_master()
+            && crate::ValMasterEpoch::<T>::get() != 0
+            && approvals.is_empty()
+        {
+            return None;
+        }
+        Some((encoded, approvals))
+    }
+
     /// Get approved outgoing requests data and proofs.
     pub fn get_approved_requests(
         hashes: &[H256],
         network_id: Option<T::NetworkId>,
     ) -> Result<Vec<(OutgoingRequestEncoded, Vec<SignatureParams>)>, DispatchError> {
-        let items = hashes
-            .iter()
-            .take(Self::ITEMS_LIMIT)
-            .filter_map(|hash| {
-                if let Some(net_id) = network_id {
-                    if Self::visible_request_status(net_id, hash)? == RequestStatus::ApprovalsReady
-                    {
-                        if Self::is_decommissioned_legacy_ethereum_xor_outgoing_transfer_request(
-                            net_id, hash,
-                        ) {
-                            return None;
-                        }
-                        let request: OffchainRequest<T> = Requests::get(net_id, hash)?;
-                        match request {
-                            OffchainRequest::Outgoing(request, hash) => {
-                                let encoded = request.to_eth_abi(hash).ok()?;
-                                Self::get_approvals(&[hash], Some(net_id))
-                                    .ok()?
-                                    .pop()
-                                    .map(|approvals| vec![(encoded, approvals)])
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(
-                        BridgeAccount::<T>::iter_keys()
-                            .filter(|net_id| {
-                                RequestStatuses::<T>::get(net_id, hash)
-                                    == Some(RequestStatus::ApprovalsReady)
-                            })
-                            .filter_map(|net_id| {
-                                if Self::is_decommissioned_legacy_ethereum_xor_outgoing_transfer_request(
-                                    net_id, hash,
-                                ) {
-                                    return None;
-                                }
-                                let request: OffchainRequest<T> = Requests::get(net_id, hash)?;
-                                match request {
-                                    OffchainRequest::Outgoing(request, hash) => {
-                                        let encoded = request.to_eth_abi(hash).ok()?;
-                                        Self::get_approvals(&[hash], Some(net_id))
-                                            .ok()?
-                                            .pop()
-                                            .map(|approvals| (encoded, approvals))
-                                    }
-                                    _ => None,
-                                }
-                            })
-                            .collect(),
-                    )
-                }
-            })
-            .flatten()
-            .collect();
+        let mut items = Vec::new();
+        for &hash in hashes.iter().take(Self::ITEMS_LIMIT) {
+            if let Some(network) = network_id {
+                items.extend(Self::approved_request(network, hash));
+            } else {
+                items.extend(
+                    BridgeAccount::<T>::iter_keys()
+                        .filter_map(|network| Self::approved_request(network, hash)),
+                );
+            }
+        }
         Ok(items)
     }
 

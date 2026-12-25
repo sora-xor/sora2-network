@@ -76,19 +76,7 @@ impl Log {
 
     /// Returns true if the log has been removed.
     pub fn is_removed(&self) -> bool {
-        match self.removed {
-            Some(val_removed) => return val_removed,
-            None => (),
-        }
-        match self.log_type {
-            Some(ref val_log_type) => {
-                if val_log_type == "removed" {
-                    return true;
-                }
-            }
-            None => (),
-        }
-        false
+        self.removed.unwrap_or(false) || self.log_type.as_deref() == Some("removed")
     }
 }
 

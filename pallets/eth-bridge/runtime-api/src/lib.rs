@@ -39,6 +39,11 @@ use sp_std::prelude::*;
 pub mod recovery;
 
 sp_api::decl_runtime_apis! {
+    /// Evaluate an outgoing signature in the storage and runtime code of the selected block.
+    pub trait EthBridgeSigningApi<NetworkId: Codec, Hash: Codec, AccountId: Codec> {
+        fn outgoing_approval_digest(network: NetworkId, request: Hash, peer: AccountId) -> Option<[u8; 32]>;
+    }
+
     pub trait EthBridgeRuntimeApi<
         Hash,
         Approval,

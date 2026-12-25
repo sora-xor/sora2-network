@@ -11,10 +11,10 @@ use eth_bridge::requests::{
 use frame_support::{dispatch::GetDispatchInfo, storage::storage_prefix, traits::Currency};
 use framenode_runtime::{
     eth_bridge, AccountId, Assets, Balances, BridgeMultisig, Runtime, RuntimeCall, Signature,
-    SignedExtra, System, UncheckedExtrinsic, XorFee,
+    SignedExtra, System, UncheckedExtrinsic,
 };
 use sc_executor::WasmExecutor;
-use sc_executor_common::runtime_blob::RuntimeBlob;
+use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{
     ecdsa, offchain::testing::TestOffchainExt, offchain::OffchainWorkerExt, Pair, H160, H256,
 };
@@ -42,6 +42,35 @@ fn network_key(item: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn setup(wasm: &[u8]) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>, ecdsa::Pair) {
+    let policy = framenode_runtime::incident_recovery::compiled_policy()
+        .expect("verified compiled recovery policy");
+    setup_with_commitments(wasm, policy.commitment(), policy.terminal_audit_commitment)
+}
+
+pub(super) fn setup_with_public_policy(
+    wasm: &[u8],
+) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>, ecdsa::Pair) {
+    // Native dev builds omit the release policy overlay. Use the public
+    // completed-state commitment for the disposable host fixture.
+    let controls: Vec<(sp_core::Bytes, Option<sp_core::Bytes>)> = serde_json::from_str(
+        include_str!("../../runtime/src/liberland_history/incident-controls.json"),
+    )
+    .unwrap();
+    let raw = controls
+        .iter()
+        .find(|(k, _)| k.0 == recovery::TERMINAL_AUDIT_STORAGE_KEY)
+        .and_then(|(_, v)| v.as_ref())
+        .expect("completed recovery audit");
+    let (commitment, terminal, _) =
+        <([u8; 32], [u8; 32], u32)>::decode_all(&mut &raw.0[..]).unwrap();
+    setup_with_commitments(wasm, commitment, terminal)
+}
+
+pub(super) fn setup_with_commitments(
+    wasm: &[u8],
+    commitment: [u8; 32],
+    terminal_audit: [u8; 32],
+) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>, ecdsa::Pair) {
     let mut storage = framenode_chain_spec::main_net_coded()
         .build_storage()
         .expect("offline mainnet genesis fixture");
@@ -53,9 +82,6 @@ pub(super) fn setup(wasm: &[u8]) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>,
     );
     let mut ext = sp_io::TestExternalities::new(storage);
     let (keys, user_key) = ext.execute_with(|| {
-        let policy = framenode_runtime::incident_recovery::compiled_policy()
-            .expect("verified compiled recovery policy");
-        let commitment = policy.commitment();
         assert_eq!(
             H256(commitment),
             H256::from_str("1f4e11427a9c0a61a4868af40c9e0bdf263bb44a9ee59886a537c52164f3cdbb")
@@ -81,6 +107,13 @@ pub(super) fn setup(wasm: &[u8]) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>,
         eth_bridge::Peers::<Runtime>::insert(0, peers);
         eth_bridge::BridgeAccount::<Runtime>::insert(0, &bridge);
 
+        // Fund the disposable genesis balances before switching to the release
+        // policy. The separately executed Wasm enforces that policy thereafter.
+        let user_key = ecdsa::Pair::from_seed(&[84; 32]);
+        let user = account(&user_key);
+        let _ = Balances::make_free_balance_be(&user, common::balance!(10000));
+        Assets::mint_unchecked(&PSWAP, &user, 1_000).unwrap();
+
         // Coherent completed recovery is retained, including its historical
         // halt marker. There is deliberately no peer/governance release record.
         sp_io::storage::set(recovery::POLICY_STORAGE_KEY, &commitment);
@@ -100,7 +133,7 @@ pub(super) fn setup(wasm: &[u8]) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>,
         );
         sp_io::storage::set(
             recovery::TERMINAL_AUDIT_STORAGE_KEY,
-            &(commitment, policy.terminal_audit_commitment, 1u32).encode(),
+            &(commitment, terminal_audit, 1u32).encode(),
         );
         sp_io::storage::set(recovery::INCOMING_AUDIT_PENDING_KEY, &0u32.encode());
         for key in recovery::TRANSIENT_CONTEXT_KEYS {
@@ -156,16 +189,25 @@ pub(super) fn setup(wasm: &[u8]) -> (sp_io::TestExternalities, Vec<ecdsa::Pair>,
             .concat(),
         );
         System::inc_providers(&bridge);
-        let user_key = ecdsa::Pair::from_seed(&[84; 32]);
-        let user = account(&user_key);
-        let _ = Balances::make_free_balance_be(&user, common::balance!(100));
-        Assets::mint_unchecked(&PSWAP, &user, 1_000).unwrap();
         (keys, user_key)
     });
     (ext, keys, user_key)
 }
 
-fn signed(call: RuntimeCall, who: &ecdsa::Pair, signer: &ecdsa::Pair) -> UncheckedExtrinsic {
+pub(super) fn signed(
+    call: RuntimeCall,
+    who: &ecdsa::Pair,
+    signer: &ecdsa::Pair,
+) -> UncheckedExtrinsic {
+    signed_at_version(call, who, signer, &framenode_runtime::VERSION)
+}
+
+fn signed_at_version(
+    call: RuntimeCall,
+    who: &ecdsa::Pair,
+    signer: &ecdsa::Pair,
+    version: &sc_executor::RuntimeVersion,
+) -> UncheckedExtrinsic {
     let extra: SignedExtra = (
         frame_system::AuthorizeCall::new(),
         frame_system::CheckSpecVersion::<Runtime>::new(),
@@ -176,7 +218,12 @@ fn signed(call: RuntimeCall, who: &ecdsa::Pair, signer: &ecdsa::Pair) -> Uncheck
         frame_system::CheckWeight::<Runtime>::new(),
         framenode_runtime::charge_tx_payment_extension(),
     );
-    let payload = framenode_runtime::SignedPayload::new(call.clone(), extra.clone()).unwrap();
+    let mut implicit =
+        <SignedExtra as sp_runtime::traits::TransactionExtension<RuntimeCall>>::implicit(&extra)
+            .unwrap();
+    implicit.1 = version.spec_version;
+    implicit.2 = version.transaction_version;
+    let payload = framenode_runtime::SignedPayload::from_raw(call.clone(), extra.clone(), implicit);
     let signature = payload.using_encoded(|bytes| signer.sign(bytes));
     UncheckedExtrinsic::new_signed(call, account(who), Signature::Ecdsa(signature), extra)
 }
@@ -188,18 +235,50 @@ pub(super) fn execute(
     method: &str,
     input: &[u8],
 ) -> Vec<u8> {
-    executor
-        .uncached_call(
-            RuntimeBlob::uncompress_if_needed(wasm).unwrap(),
-            &mut ext.ext(),
-            false,
-            method,
-            input,
-        )
-        .expect("actual candidate executes through production host functions")
+    let code = RuntimeCode {
+        code_fetcher: &WrappedRuntimeCode(wasm.into()),
+        heap_pages: None,
+        hash: sp_io::hashing::blake2_256(wasm).to_vec(),
+    };
+    let context = if method == "OffchainWorkerApi_offchain_worker" {
+        CallContext::Offchain
+    } else {
+        CallContext::Onchain { import: false }
+    };
+    let (result, native) = executor.call(&mut ext.ext(), &code, method, input, context);
+    assert!(!native);
+    result.expect("actual candidate executes through production host functions")
 }
 
-fn apply(
+fn assert_transfer_fee_is_funded(
+    executor: &WasmExecutor<crate::service::HostFunctions>,
+    wasm: &[u8],
+    ext: &mut sp_io::TestExternalities,
+    tx: &UncheckedExtrinsic,
+    user: &ecdsa::Pair,
+) {
+    let len = u32::try_from(tx.encoded_size()).unwrap();
+    let raw = execute(
+        executor,
+        wasm,
+        ext,
+        "TransactionPaymentApi_query_info",
+        &(tx, len).encode(),
+    );
+    let (_, _, fee) = <(
+        frame_support::weights::Weight,
+        frame_support::dispatch::DispatchClass,
+        u128,
+    )>::decode_all(&mut &raw[..])
+    .unwrap();
+    assert!(fee > 0);
+    ext.execute_with(|| {
+        let required = fee.checked_add(Balances::minimum_balance()).unwrap();
+        assert!(Balances::free_balance(account(user)) >= required);
+    });
+}
+
+pub(super) fn apply(
     executor: &WasmExecutor<crate::service::HostFunctions>,
     wasm: &[u8],
     ext: &mut sp_io::TestExternalities,
@@ -310,30 +389,21 @@ fn ocw_only_halt_wasm_accepts_signed_operations_without_unhalt_and_keeps_seven_b
         Some(hash)
     ));
     let executor = WasmExecutor::<crate::service::HostFunctions>::builder().build();
-    let (mut ext, peers, user) = setup(&wasm);
+    let (mut ext, peers, user) = setup_with_public_policy(&wasm);
+    let raw = execute(&executor, &wasm, &mut ext, "Core_version", &[]);
+    let version = sc_executor::RuntimeVersion::decode_all(&mut &raw[..]).unwrap();
+    assert!(matches!(version.spec_version, 142..=144));
+    let signed = |call, who: &ecdsa::Pair, signer: &ecdsa::Pair| {
+        signed_at_version(call, who, signer, &version)
+    };
     let transfer = RuntimeCall::EthBridge(eth_bridge::Call::transfer_to_sidechain {
         asset_id: PSWAP,
         to: H160::repeat_byte(86),
         amount: 100,
         network_id: 0,
     });
-    ext.execute_with(|| {
-        let tx = signed(transfer.clone(), &user, &user);
-        let fee = XorFee::compute_fee(
-            tx.encoded_size().try_into().unwrap(),
-            &transfer,
-            &transfer.get_dispatch_info(),
-            0,
-        )
-        .0;
-        assert!(fee > 0);
-        let endowed = fee
-            .checked_add(Balances::minimum_balance())
-            .unwrap()
-            .checked_add(common::balance!(1))
-            .unwrap();
-        let _ = Balances::make_free_balance_be(&account(&user), endowed);
-    });
+    let fee_tx = ext.execute_with(|| signed(transfer.clone(), &user, &user));
+    assert_transfer_fee_is_funded(&executor, &wasm, &mut ext, &fee_tx, &user);
     let invalid = ext.execute_with(|| signed(transfer.clone(), &user, &peers[0]));
     assert_eq!(
         apply(&executor, &wasm, &mut ext, invalid),
@@ -450,15 +520,20 @@ fn ocw_only_halt_wasm_accepts_signed_operations_without_unhalt_and_keeps_seven_b
             assert!(!bridge_types::recovery::hashi_quarantined(0u32, *hash));
         }
     });
-    // Ordinary consensus validation does not inherit an operator's local policy.
-    let first = ext.execute_with(|| {
-        signed(
-            approval(&request, blocked[0], &peers[0]),
-            &peers[0],
-            &peers[0],
-        )
-    });
-    assert!(validate(&executor, &wasm, &mut ext, first).is_ok());
+    // The older runtime allowed fresh signatures for these synthetic pending
+    // records. Spec 144 requires a canonical registration and its commitment.
+    for hash in &blocked {
+        let tx = ext.execute_with(|| {
+            assert!(!eth_bridge::OutgoingSigningDigests::<Runtime>::contains_key(0, hash));
+            signed(approval(&request, *hash, &peers[0]), &peers[0], &peers[0])
+        });
+        assert_eq!(
+            validate(&executor, &wasm, &mut ext, tx).is_ok(),
+            version.spec_version < 144,
+            "uncommitted approval at {hash:x} under spec {}",
+            version.spec_version
+        );
+    }
     // Confirm the exact scanner import is eligible before enabling the local
     // policy, so a rejection cannot be explained by the request's status.
     let blocked_withdrawal = blocked[0];
@@ -501,4 +576,146 @@ fn ocw_only_halt_wasm_accepts_signed_operations_without_unhalt_and_keeps_seven_b
             assert!(sp_io::storage::get(&bridge_types::recovery::hashi_key(0u32, hash)).is_none());
         });
     }
+}
+
+/// Independent Solidity ABI oracle for the fixture's V3 receiveBySidechainAssetId.
+/// The eight static words are followed by the single dynamic method-name string.
+fn fixture_transfer_digest(hash: H256, sender: &AccountId) -> [u8; 32] {
+    let mut words = [[0u8; 32]; 10];
+    words[0][30..].copy_from_slice(&256u16.to_be_bytes());
+    words[1][12..].fill(66); // address(this) from setup_with_commitments
+    let asset: H256 = PSWAP.into();
+    words[2].copy_from_slice(asset.as_bytes());
+    words[3][31] = 100;
+    words[4][12..].fill(86); // destination on Ethereum
+    words[5][12..].copy_from_slice(&sender.encode()[..20]);
+    words[6].copy_from_slice(hash.as_bytes());
+    // words[7] is the SORA v2 bridge network identifier 0.
+    let method = b"transferOwned";
+    words[8][31] = method.len() as u8;
+    words[9][..method.len()].copy_from_slice(method);
+    let inner = sp_io::hashing::keccak_256(&words.concat());
+    let mut personal = b"\x19Ethereum Signed Message:\n32".to_vec();
+    personal.extend_from_slice(&inner);
+    sp_io::hashing::keccak_256(&personal)
+}
+
+#[test]
+#[ignore = "requires the independently pinned spec 144 release Wasm"]
+fn spec144_outgoing_approval_digest_binds_v3_and_refuses_legacy_or_quarantined_requests() {
+    let wasm = std::fs::read(std::env::var("SORA_OCW_ONLY_WASM").unwrap()).unwrap();
+    let expected = H256::from_str(&std::env::var("SORA_OCW_ONLY_WASM_BLAKE2").unwrap()).unwrap();
+    assert_eq!(H256(sp_io::hashing::blake2_256(&wasm)), expected);
+    let executor = WasmExecutor::<crate::service::HostFunctions>::builder().build();
+    let (mut ext, peers, user) = setup_with_public_policy(&wasm);
+    let version = execute(&executor, &wasm, &mut ext, "Core_version", &[]);
+    assert_eq!(
+        sc_executor::RuntimeVersion::decode_all(&mut &version[..])
+            .unwrap()
+            .spec_version,
+        144
+    );
+    let transfer = RuntimeCall::EthBridge(eth_bridge::Call::transfer_to_sidechain {
+        asset_id: PSWAP,
+        to: H160::repeat_byte(86),
+        amount: 100,
+        network_id: 0,
+    });
+    let tx = ext.execute_with(|| signed(transfer, &user, &user));
+    assert_transfer_fee_is_funded(&executor, &wasm, &mut ext, &tx, &user);
+    assert_eq!(apply(&executor, &wasm, &mut ext, tx), Ok(Ok(())));
+    let hash = ext.execute_with(|| {
+        *eth_bridge::RequestsQueue::<Runtime>::get(0)
+            .last()
+            .expect("registered outgoing transfer")
+    });
+    let digest = fixture_transfer_digest(hash, &account(&user));
+    let input = (0u32, hash, account(&peers[0])).encode();
+    let api = |ext: &mut sp_io::TestExternalities| {
+        let raw = execute(
+            &executor,
+            &wasm,
+            ext,
+            "EthBridgeSigningApi_outgoing_approval_digest",
+            &input,
+        );
+        Option::<[u8; 32]>::decode_all(&mut &raw[..]).unwrap()
+    };
+    assert_eq!(
+        ext.execute_with(|| eth_bridge::OutgoingSigningDigests::<Runtime>::get(0, hash)),
+        Some(digest)
+    );
+    assert_eq!(api(&mut ext), Some(digest));
+    if let Some(path) = std::env::var_os("SORA_HASHI_RPC_FIXTURE") {
+        // Export only changes produced by this disposable test; the operator's local
+        // node builds its own public genesis and loads the separately pinned release Wasm.
+        let keys = ext
+            .overlayed_changes()
+            .changes()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        let overlay = ext.execute_with(|| {
+            keys.into_iter()
+                .filter(|key| key != sp_core::storage::well_known_keys::CODE)
+                .map(|key| {
+                    let value =
+                        sp_io::storage::get(&key).map(|value| sp_core::Bytes(value.to_vec()));
+                    (sp_core::Bytes(key), value)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+        let inputs = peers
+            .iter()
+            .map(|key| {
+                let peer = account(key);
+                let input = (0u32, hash, &peer).encode();
+                let raw = execute(
+                    &executor,
+                    &wasm,
+                    &mut ext,
+                    "EthBridgeSigningApi_outgoing_approval_digest",
+                    &input,
+                );
+                assert_eq!(raw, Some(digest).encode());
+                serde_json::json!({
+                    "peer": sp_core::Bytes(peer.encode()),
+                    "input": sp_core::Bytes(input),
+                })
+            })
+            .collect::<Vec<_>>();
+        let fixture = serde_json::json!({
+            "format": 1,
+            "codeHash": expected,
+            "request": hash,
+            "digest": sp_core::Bytes(digest.to_vec()),
+            "inputs": inputs,
+            "overlay": overlay,
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+    }
+    let contract_key = network_key(b"BridgeContractAddress");
+    ext.execute_with(|| sp_io::storage::set(&contract_key, &H160::repeat_byte(67).encode()));
+    assert_eq!(api(&mut ext), None);
+    ext.execute_with(|| sp_io::storage::set(&contract_key, &H160::repeat_byte(66).encode()));
+    assert_eq!(api(&mut ext), Some(digest));
+
+    let tombstone = bridge_types::recovery::hashi_key(0u32, hash);
+    ext.execute_with(|| sp_io::storage::set(&tombstone, &[1]));
+    assert_eq!(api(&mut ext), None);
+    ext.execute_with(|| {
+        sp_io::storage::clear(&tombstone);
+        sp_io::storage::set(
+            &network_key(b"BridgeSignatureVersions"),
+            &eth_bridge::BridgeSignatureVersion::V2.encode(),
+        );
+    });
+    assert_eq!(api(&mut ext), None);
+    ext.execute_with(|| {
+        sp_io::storage::set(
+            &network_key(b"BridgeSignatureVersions"),
+            &eth_bridge::BridgeSignatureVersion::V3.encode(),
+        );
+        eth_bridge::OutgoingSigningDigests::<Runtime>::remove(0, hash);
+    });
+    assert_eq!(api(&mut ext), None);
 }

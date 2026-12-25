@@ -59,7 +59,7 @@ pub static ADD_ETH_NATIVE_TOKEN_TX_HASH_ARG_POS: usize = 4;
 
 pub static ADD_NEW_SIDECHAIN_TOKEN_FN: OnceBox<Function> = OnceBox::new();
 pub static ADD_NEW_SIDECHAIN_TOKEN_ID: OnceBox<MethodId> = OnceBox::new();
-pub static ADD_NEW_SIDECHAIN_TOKEN_TX_HASH_ARG_POS: usize = 5;
+pub static ADD_NEW_SIDECHAIN_TOKEN_TX_HASH_ARG_POS: usize = 4;
 
 pub static ADD_PEER_BY_PEER_FN: OnceBox<Function> = OnceBox::new();
 pub static ADD_PEER_BY_PEER_ID: OnceBox<MethodId> = OnceBox::new();

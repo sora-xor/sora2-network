@@ -44,10 +44,10 @@ fn block_identifiers_preserve_eip1898_and_named_block_semantics() {
 }
 
 #[test]
-fn log_removal_prefers_explicit_flag_over_legacy_type() {
+fn log_removal_rejects_either_removal_signal() {
     for (removed, kind, expected) in [
         (Some(true), None, true),
-        (Some(false), Some("removed"), false),
+        (Some(false), Some("removed"), true),
         (None, Some("removed"), true),
         (None, Some("mined"), false),
         (None, None, false),

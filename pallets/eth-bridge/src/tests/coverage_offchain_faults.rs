@@ -1,4 +1,4 @@
-use super::coverage_paths::{deposit_log, header, outgoing};
+use super::coverage_paths::{deposit_log, header, outgoing, registered_outgoing};
 use super::*;
 use crate::requests::{OutgoingRemovePeer, RequestStatus};
 use crate::tests::{mock::*, Error};
@@ -10,13 +10,20 @@ use sp_core::{crypto::KeyTypeId, ecdsa, ed25519, sr25519, H160};
 use sp_keystore::{testing::MemoryKeystore, Error as KeystoreError, Keystore, KeystoreExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A real memory keystore with one failure at the host boundary: the key may be
-/// removed between enumeration and signing, or its signer may be unavailable.
-struct UnavailableKeystore {
+#[derive(Clone, Copy)]
+enum SigningResponse {
+    Valid,
+    Prohibited,
+    Unavailable,
+    OtherDigest,
+    NonCanonicalParity,
+    NonCanonicalScalar,
+}
+struct BridgeKeystore {
     inner: MemoryKeystore,
     reads: AtomicUsize,
     visible_reads: usize,
-    fail_prehash: bool,
+    signing: SigningResponse,
 }
 
 macro_rules! forward_keystore {
@@ -27,7 +34,7 @@ macro_rules! forward_keystore {
     };
 }
 
-impl Keystore for UnavailableKeystore {
+impl Keystore for BridgeKeystore {
     forward_keystore! {
         fn sr25519_public_keys(key_type: KeyTypeId) -> Vec<sr25519::Public>;
         fn sr25519_generate_new(key_type: KeyTypeId, seed: Option<&str>) -> Result<sr25519::Public, KeystoreError>;
@@ -58,19 +65,34 @@ impl Keystore for UnavailableKeystore {
         public: &ecdsa::Public,
         msg: &[u8; 32],
     ) -> Result<Option<ecdsa::Signature>, KeystoreError> {
-        if self.fail_prehash {
-            Err(KeystoreError::Unavailable)
-        } else {
-            self.inner.ecdsa_sign_prehashed(key_type, public, msg)
+        assert!(
+            !matches!(self.signing, SigningResponse::Prohibited),
+            "ineligible master approval reached the keystore"
+        );
+        if matches!(self.signing, SigningResponse::Unavailable) {
+            return Err(KeystoreError::Unavailable);
         }
+        let digest = match self.signing {
+            SigningResponse::OtherDigest => &[0u8; 32],
+            _ => msg,
+        };
+        let mut signature = self.inner.ecdsa_sign_prehashed(key_type, public, digest)?;
+        if let Some(value) = &mut signature {
+            match self.signing {
+                SigningResponse::NonCanonicalParity => value.0[64] = 27,
+                SigningResponse::NonCanonicalScalar => value.0[32..64].fill(0xff),
+                _ => {}
+            }
+        }
+        Ok(signature)
     }
 }
 
-fn install_unavailable_keystore(
+fn install_bridge_keystore(
     ext: &mut sp_io::TestExternalities,
     state: &State,
     visible_reads: usize,
-    fail_prehash: bool,
+    signing: SigningResponse,
 ) {
     let key = &state.networks[&0].ocw_keypairs[0];
     let inner = MemoryKeystore::new();
@@ -81,24 +103,29 @@ fn install_unavailable_keystore(
             key.0.as_ref(),
         )
         .unwrap();
-    ext.register_extension(KeystoreExt::new(UnavailableKeystore {
+    ext.register_extension(KeystoreExt::new(BridgeKeystore {
         inner,
         reads: AtomicUsize::new(0),
         visible_reads,
-        fail_prehash,
+        signing,
     }));
 }
 
 #[test]
 fn outgoing_signing_failure_and_key_removal_are_distinct_from_submission_failure() {
-    for (visible_reads, fail_prehash) in [(usize::MAX, true), (2, false)] {
+    for (visible_reads, signing) in [
+        (usize::MAX, SigningResponse::Unavailable),
+        (2, SigningResponse::Valid),
+        (usize::MAX, SigningResponse::OtherDigest),
+        (usize::MAX, SigningResponse::NonCanonicalParity),
+        (usize::MAX, SigningResponse::NonCanonicalScalar),
+    ] {
         let (mut ext, state) = ExtBuilder::default().build();
-        install_unavailable_keystore(&mut ext, &state, visible_reads, fail_prehash);
+        install_bridge_keystore(&mut ext, &state, visible_reads, signing);
         ext.execute_with(|| {
-            let request = outgoing();
-            let hash = OffchainRequest::outgoing(request.clone()).hash();
+            let hash = registered_outgoing();
             assert_eq!(
-                EthBridge::handle_outgoing_request(request, hash),
+                EthBridge::handle_outgoing_request(0, hash, mock_finalized_head(1)),
                 Err(Error::FailedToSignMessage)
             );
             let metric = EthBridge::per_network_reason_metric_key(
@@ -117,51 +144,154 @@ fn outgoing_signing_failure_and_key_removal_are_distinct_from_submission_failure
 }
 
 #[test]
+fn governed_signing_delay_restarts_for_each_request_epoch() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        OutgoingApprovalDelayMsConst::set(500);
+        let hash = H256::repeat_byte(19);
+        let peer = sp_io::crypto::ecdsa_public_keys(crate::KEY_TYPE)
+            .pop()
+            .unwrap();
+        let elapsed = || EthBridge::outgoing_approval_delay_elapsed(0, hash, &peer);
+        state.offchain_state.write().timestamp = 1000u64.into();
+        assert!(!elapsed());
+        state.offchain_state.write().timestamp = 1500u64.into();
+        assert!(elapsed());
+        crate::ValMasterRequestEpoch::<Runtime>::insert(hash, 1);
+        assert!(!elapsed());
+        state.offchain_state.write().timestamp = 2000u64.into();
+        assert!(elapsed());
+        crate::ValMasterRequestEpoch::<Runtime>::insert(hash, 2);
+        assert!(!elapsed());
+        state.offchain_state.write().timestamp = 2499u64.into();
+        assert!(!elapsed());
+        state.offchain_state.write().timestamp = 2500u64.into();
+        assert!(elapsed());
+    });
+}
+
+#[test]
+fn master_signing_requires_finalized_governance_exact_code_and_unused_hash_before_keystore() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Case {
+        Ready,
+        Unfinalized,
+        WrongCode,
+        Spent,
+    }
+    for case in [Case::Ready, Case::Unfinalized, Case::WrongCode, Case::Spent] {
+        let (mut ext, state) = ExtBuilder::default().build();
+        let signing = if case == Case::Ready {
+            SigningResponse::Valid
+        } else {
+            SigningResponse::Prohibited
+        };
+        install_bridge_keystore(&mut ext, &state, usize::MAX, signing);
+        ext.execute_with(|| {
+            let head = mock_finalized_head(1);
+            if case == Case::Unfinalized {
+                System::set_block_number(2);
+            }
+            let code = vec![0x60, 0x11];
+            let d = crate::ValMasterDomain {
+                version: 2,
+                chain_id: 1,
+                master: crate::val_master::VAL_MASTER_PROXY,
+                implementation: H160::repeat_byte(9),
+                runtime_code_hash: H256(sp_io::hashing::keccak_256(&code)),
+            };
+            let token = crate::val_master::VAL_TOKEN;
+            let asset: AssetId = common::VAL.into();
+            crate::ValMasterContractAddress::<Runtime>::put(d.master);
+            assert_ok!(EthBridge::set_val_master_domain(
+                RuntimeOrigin::root(),
+                Some(d)
+            ));
+            let old = crate::RegisteredSidechainToken::<Runtime>::get(0, asset).unwrap();
+            crate::RegisteredSidechainAsset::<Runtime>::remove(0, old);
+            crate::RegisteredSidechainToken::<Runtime>::insert(0, asset, token);
+            crate::RegisteredSidechainAsset::<Runtime>::insert(0, token, asset);
+            let user = get_account_id_from_seed::<sr25519::Public>("Alice");
+            Assets::mint_to(&asset, &user, &user, 100).unwrap();
+            assert_ok!(EthBridge::transfer_to_sidechain(
+                RuntimeOrigin::signed(user),
+                asset,
+                H160::repeat_byte(22),
+                100,
+                0
+            ));
+            let hash = crate::tests::last_outgoing_request(0).unwrap().1;
+            if case == Case::Unfinalized {
+                // Even a matching finalized ABI digest cannot authorize a newly changed code pin.
+                let signer = &state.networks[&0].ocw_keypairs[0].1;
+                let digest = EthBridge::outgoing_approval_digest(0, hash, signer).unwrap();
+                push_global_json_rpc_response(types::Bytes(Some(digest).encode()));
+            } else {
+                push_global_json_rpc_response(types::U64::from(64));
+                push_global_json_rpc_response(types::U64::from(1));
+                push_global_json_rpc_response(
+                    serde_json::json!({"number":"0x22","hash":types::H256::repeat_byte(4)}),
+                );
+                let mut word = [0; 32];
+                word[12..].copy_from_slice(&d.implementation.0);
+                push_global_json_rpc_response(types::H256(word));
+                push_global_json_rpc_response(types::Bytes(if case == Case::WrongCode {
+                    vec![1]
+                } else {
+                    code
+                }));
+                if case != Case::WrongCode {
+                    push_global_json_rpc_response(types::Bytes(ethabi::encode(&[Token::Bool(
+                        case == Case::Spent,
+                    )])));
+                }
+            }
+            let result = EthBridge::handle_outgoing_request(0, hash, head);
+            if case == Case::Ready {
+                assert_ok!(result);
+                assert_eq!(state.pool_state.read().transactions.len(), 1);
+            } else {
+                assert_eq!(result, Err(Error::FinalizedApprovalUnavailable));
+                assert!(state.pool_state.read().transactions.is_empty());
+                assert!(state.pending_txs().is_empty());
+            }
+        });
+    }
+}
+
+#[test]
 fn failed_signed_transaction_construction_never_creates_or_replaces_retry_records() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
-        let call = frame_system::Call::<Runtime>::remark { remark: vec![1] };
+        let call = crate::Call::<Runtime>::cancel_pending_multisig {
+            network_id: 0,
+            call_hash: [9; 32],
+            timepoint: Default::default(),
+        };
         set_signed_transaction_creation_results(&[false]);
         assert_eq!(
             EthBridge::send_transaction(call.clone()),
             Err(Error::NoLocalAccountForSigning)
         );
         assert!(state.pending_txs().is_empty());
-        let signer = EthBridge::get_signer().unwrap();
-        let account = Signer::<Runtime, crate::offchain::crypto::TestAuthId>::keystore_accounts()
-            .next()
-            .unwrap();
-        // Use an actual protocol retry for the post-sign reconstruction failure;
-        // generic calls remain supported only by the direct send helper.
-        let retry_call = crate::Call::<Runtime>::import_incoming_request {
-            load_incoming_request: crate::requests::LoadIncomingRequest::Transaction(
-                crate::requests::LoadIncomingTransactionRequest::new(
-                    alice(),
-                    H256::repeat_byte(61),
-                    Default::default(),
-                    crate::requests::IncomingTransactionRequestKind::Transfer,
-                    0,
-                ),
-            ),
-            incoming_request_result: Err(crate::Error::<Runtime>::EthTransactionIsFailed.into()),
-        };
-        let mut tx = SignedTransactionData::<Runtime>::new(H256::repeat_byte(1), None, retry_call);
-        let original = tx.encode();
+        // One signing operation suffices to submit and identify the transaction.
         set_signed_transaction_creation_results(&[true, false]);
-        assert!(!tx.resend(&signer));
-        assert_eq!(tx.encode(), original);
-        set_signed_transaction_creation_results(&[false]);
-        EthBridge::add_pending_extrinsic(call, &account, true);
-        assert!(state.pending_txs().is_empty());
+        assert_ok!(EthBridge::send_transaction(call.clone()));
+        let submitted = state.pool_state.read().transactions[0].clone();
+        let sent_hash = H256(blake2_256(&submitted));
+        assert!(state.pending_txs().contains_key(&sent_hash));
+        assert_eq!(
+            EthBridge::send_transaction(call),
+            Err(Error::NoLocalAccountForSigning)
+        );
         assert_eq!(state.pool_state.read().transactions.len(), 1);
         set_signed_transaction_creation_results(&[false]);
-        let request = outgoing();
-        let hash = OffchainRequest::outgoing(request.clone()).hash();
+        let hash = registered_outgoing();
         assert_eq!(
-            EthBridge::handle_outgoing_request(request, hash),
+            EthBridge::handle_outgoing_request(0, hash, mock_finalized_head(1)),
             Err(Error::FailedToSignMessage)
         );
-        assert!(state.pending_txs().is_empty());
+        assert_eq!(state.pending_txs().len(), 1);
     });
 }
 
@@ -292,7 +422,7 @@ fn queued_quarantined_and_dependency_blocked_requests_are_retained_without_signi
         }
         RequestsQueue::<Runtime>::insert(0, &hashes);
         push_global_json_rpc_response(types::U64::from(0));
-        EthBridge::handle_network(0, 1);
+        EthBridge::handle_network(0, mock_finalized_head(1));
         assert_eq!(RequestsQueue::<Runtime>::get(0), hashes);
         assert!(state.pending_txs().is_empty());
         assert!(state.pool_state.read().transactions.is_empty());
@@ -490,23 +620,10 @@ fn retry_batch_limit_preserves_deferred_transactions_for_the_next_block() {
             20
         ));
         let after = state.pending_txs();
-        assert_eq!(
-            after.len(),
-            usize::from(MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE + 1)
-        );
-        assert_eq!(
-            after
-                .values()
-                .filter(|tx| tx.submitted_at == Some(20))
-                .count(),
-            usize::from(MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE)
-        );
+        assert_eq!(after.len(), 1);
         let deferred = H256::repeat_byte(MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE + 1);
         assert_eq!(after[&deferred].encode(), pending[&deferred].encode());
-        assert_eq!(
-            state.pool_state.read().transactions.len(),
-            usize::from(MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE)
-        );
+        assert!(state.pool_state.read().transactions.is_empty());
         assert_ok!(EthBridge::handle_substrate_block(
             SubstrateBlockLimited {
                 header: header(21),
@@ -514,19 +631,13 @@ fn retry_batch_limit_preserves_deferred_transactions_for_the_next_block() {
             },
             21
         ));
-        assert!(state
-            .pending_txs()
-            .values()
-            .all(|tx| tx.submitted_at.is_some()));
-        assert_eq!(
-            state.pool_state.read().transactions.len(),
-            usize::from(MAX_SUCCESSFUL_SENT_SIGNED_TX_PER_ONCE + 1)
-        );
+        assert!(state.pending_txs().is_empty());
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
 #[test]
-fn failed_queue_preserves_non_multisig_calls_without_attempting_import_recovery() {
+fn failed_queue_discards_non_multisig_calls_without_signing_them() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         let hash = H256::repeat_byte(1);
@@ -535,13 +646,169 @@ fn failed_queue_preserves_non_multisig_calls_without_attempting_import_recovery(
             None,
             frame_system::Call::<Runtime>::remark { remark: vec![255] },
         );
-        assert!(bridge_multisig::Call::<Runtime>::decode(&mut &record.call.encode()[1..]).is_err());
         let failed = BTreeMap::from([(hash, record)]);
         StorageValueRef::persistent(STORAGE_FAILED_PENDING_TRANSACTIONS_KEY).set(&failed);
         EthBridge::handle_failed_transactions_queue();
-        assert_eq!(state.failed_pending_txs().encode(), failed.encode());
+        assert!(state.failed_pending_txs().is_empty());
         assert!(state.pending_txs().is_empty());
         assert!(state.pool_state.read().transactions.is_empty());
+    });
+}
+
+/// This peer's approval of a confirmed deposit, as the scanner builds it from the
+/// log page and its receipt. Returns the inner call bytes and the multisig timepoint.
+fn scanned_deposit_approval(
+    state: &State,
+    log: &Log,
+    from: u64,
+    to: u64,
+) -> (
+    Vec<u8>,
+    Option<bridge_multisig::BridgeTimepoint<BlockNumber>>,
+) {
+    push_global_json_rpc_response(vec![log.clone()]);
+    push_global_json_rpc_response(receipt_for_log(log));
+    let mut cursor = from;
+    assert_ok!(EthBridge::handle_logs(from, to, &mut cursor, 0));
+    assert_eq!(cursor, to + 1);
+    let pending = state.pending_txs();
+    assert_eq!(pending.len(), 1, "one approval for one deposit");
+    let RuntimeCall::Multisig(bridge_multisig::Call::as_multi {
+        id,
+        maybe_timepoint,
+        call,
+        ..
+    }) = pending.into_values().next().unwrap().call
+    else {
+        panic!("expected a bridge multisig approval")
+    };
+    assert_eq!(
+        Some(id),
+        EthBridge::bridge_account(0),
+        "the bridge multisig account"
+    );
+    let RuntimeCall::EthBridge(Call::import_incoming_request {
+        load_incoming_request,
+        incoming_request_result,
+    }) = RuntimeCall::decode(&mut &call[..]).unwrap()
+    else {
+        panic!("expected the canonical deposit import")
+    };
+    assert_eq!(
+        load_incoming_request.hash(),
+        H256(log.transaction_hash.unwrap().0)
+    );
+    assert_eq!(Some(load_incoming_request.timepoint()), maybe_timepoint);
+    assert!(incoming_request_result.is_ok());
+    (call, maybe_timepoint)
+}
+
+// 2026-11-22 review: a stock peer whose provider answers eth_getLogs for an old
+// block with an empty page (not an error) retires a waiting proposal locally and
+// never approves it through re-handling. The 4.8.19 code keeps that behaviour.
+// This pins it, and pins that the retirement marker is local to re-handling: a
+// scan of the same block (the chronological scanner, or a node priority plan
+// that points the scanner at it) still authenticates the receipt and signs the
+// same call at the same timepoint. Dispatching that approval adds it to the
+// waiting proposal instead of opening another one. The test calls the scanner's
+// `handle_logs` directly; scheduling the scan is not exercised here.
+#[test]
+fn empty_rehandle_page_retires_a_waiting_proposal_but_a_scan_of_its_block_still_joins_it() {
+    let (height, index) = (5u64, 0u32);
+    let deposit = H256::repeat_byte(0x61);
+    // The call this peer signs for the deposit, from an independent worker state.
+    let (canonical, canonical_timepoint) = {
+        let (mut ext, state) = ExtBuilder::default().build();
+        ext.execute_with(|| {
+            common::recovery::bridge_admission_fixtures::complete([1; 32]);
+            scanned_deposit_approval(&state, &deposit_log(deposit), height, height)
+        })
+    };
+
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        common::recovery::bridge_admission_fixtures::complete([1; 32]);
+        let log = deposit_log(deposit);
+        let timepoint = bridge_multisig::Pallet::<Runtime>::sidechain_timepoint(height, index);
+        assert_eq!(canonical_timepoint, Some(timepoint));
+        let id = EthBridge::bridge_account(0).unwrap();
+        let proposal = blake2_256(&canonical);
+        let peers = state.networks[&0]
+            .ocw_keypairs
+            .iter()
+            .map(|key| key.1.clone())
+            .collect::<Vec<_>>();
+        // This worker signs as the first peer. Another configured peer's import of
+        // this deposit waits for its approval (4 peers, so 3 are needed).
+        let other_peer = peers[1].clone();
+        bridge_multisig::Multisigs::<Runtime>::insert(
+            &id,
+            proposal,
+            bridge_multisig::Multisig {
+                when: timepoint,
+                deposit: 0,
+                depositor: other_peer.clone(),
+                approvals: vec![other_peer.clone()],
+            },
+        );
+        let handled = EthBridge::pending_multisig_rehandle_key(
+            "eth-bridge-ocw::eth-re-handle-handled",
+            0,
+            &proposal,
+            height,
+            index,
+        );
+        let head = height + MAX_PENDING_TX_BLOCKS_PERIOD as u64;
+        // Too young for re-handling: nothing is selected and nothing is fetched.
+        assert!(!EthBridge::handle_pending_multisig_calls(0, head - 1));
+        assert!(state.http_requests().is_empty());
+
+        // The provider answers the old [h, h + 1] query with an empty page.
+        push_global_json_rpc_response(Vec::<Log>::new());
+        assert!(EthBridge::handle_pending_multisig_calls(0, head));
+        assert_eq!(state.http_requests().len(), 1);
+        assert_eq!(state.http_requests()[0]["method"], "eth_getLogs");
+        assert_eq!(
+            StorageValueRef::persistent(&handled).get::<bool>().unwrap(),
+            Some(true)
+        );
+        assert!(state.pending_txs().is_empty());
+        assert!(state.pool_state.read().transactions.is_empty());
+        // Retired on this peer: later re-handle turns never select it again.
+        assert!(!EthBridge::handle_pending_multisig_calls(0, head + 10_000));
+        assert_eq!(state.http_requests().len(), 1);
+        let waiting = bridge_multisig::Multisigs::<Runtime>::get(&id, proposal).unwrap();
+        assert_eq!(waiting.approvals, vec![other_peer.clone()]);
+
+        // A scan of the deposit's block is unaffected by the re-handle marker.
+        let (call, maybe_timepoint) = scanned_deposit_approval(&state, &log, height, height);
+        assert_eq!(state.http_requests().len(), 3);
+        assert_eq!(call, canonical);
+        assert_eq!(blake2_256(&call), proposal);
+        assert_eq!(maybe_timepoint, Some(waiting.when));
+
+        // Dispatch the queued call with its signer's origin (the mock signature is `()`,
+        // so signing and block inclusion are not exercised): it joins the waiting
+        // proposal, which now holds two of the three approvals it needs.
+        use frame_support::traits::UnfilteredDispatchable;
+        let queued = std::mem::take(&mut state.pool_state.write().transactions);
+        assert_eq!(queued.len(), 1);
+        let xt = TestExtrinsic::decode(&mut &*queued[0]).unwrap();
+        let (signer, _, _) = xt.preamble.to_signed().expect("a signed worker approval");
+        assert_eq!(signer, peers[0]);
+        assert_ok!(xt
+            .function
+            .dispatch_bypass_filter(Some(signer.clone()).into()));
+        let joined = bridge_multisig::Multisigs::<Runtime>::get(&id, proposal).unwrap();
+        assert_eq!(joined.when, timepoint);
+        let mut approvals = vec![other_peer, signer];
+        approvals.sort();
+        assert_eq!(joined.approvals, approvals);
+        assert_eq!(
+            bridge_multisig::Multisigs::<Runtime>::iter_prefix(&id).count(),
+            1,
+            "no second proposal was opened"
+        );
     });
 }
 

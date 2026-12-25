@@ -40,7 +40,21 @@ mod tests;
 /// Subject for randomness.
 pub const RANDOMNESS_SUBJECT: &[u8] = b"beefy-leaf-extra";
 
-/// A type that is able to return current list of parachain heads that end up in the MMR leaf.
+/// Consume a complete parent-block digest before the next block clears it.
+pub trait DigestConsumer<Number> {
+    fn consume(
+        parent: Number,
+        digest: bridge_types::types::AuxiliaryDigest,
+    ) -> frame_support::weights::Weight;
+}
+impl<Number> DigestConsumer<Number> for () {
+    fn consume(
+        _: Number,
+        _: bridge_types::types::AuxiliaryDigest,
+    ) -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
 
 #[frame_support::pallet]
 pub mod pallet {
@@ -90,6 +104,7 @@ pub mod pallet {
             + scale_info::TypeInfo
             + MaxEncodedLen;
 
+        type DigestConsumer: crate::DigestConsumer<BlockNumberFor<Self>>;
         type Randomness: Randomness<RandomnessOutputOf<Self>, BlockNumberFor<Self>>;
     }
 
@@ -105,9 +120,23 @@ pub mod pallet {
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         /// Clear the latest digest. This pallet should be placed before any other pallets which is use AuxiliaryDigestHandler.
-        fn on_initialize(_now: BlockNumberFor<T>) -> Weight {
+        fn on_initialize(now: BlockNumberFor<T>) -> Weight {
+            use crate::DigestConsumer;
+            use sp_runtime::traits::{One, Saturating};
+            let mut weight = T::DbWeight::get().reads_writes(1, 1);
+            // No producer may authorize a prefix of an oversized or malformed digest.
+            if LatestDigest::<T>::decode_len().is_some_and(|n| (1..=64).contains(&n)) {
+                if let Some(logs) = LatestDigest::<T>::get() {
+                    weight.saturating_accrue(T::DbWeight::get().reads(1));
+                    weight.saturating_accrue(Weight::from_parts(5_000_000, 16_384));
+                    weight.saturating_accrue(T::DigestConsumer::consume(
+                        now.saturating_sub(One::one()),
+                        AuxiliaryDigest { logs },
+                    ));
+                }
+            }
             LatestDigest::<T>::kill();
-            <T as frame_system::Config>::DbWeight::get().writes(1)
+            weight
         }
     }
 

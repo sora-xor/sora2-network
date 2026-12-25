@@ -284,6 +284,7 @@ fn migration_queue_bypass_retains_request_kind_duplicate_and_signing_guards() {
                 timepoint: Default::default(),
             }));
         BridgeStatuses::<Runtime>::insert(1, BridgeStatus::Initialized);
+        crate::PendingPeer::<Runtime>::insert(1, bob());
         assert!(!is_legacy_xor_request::<Runtime>(0, &weak));
         assert_eq!(
             add_request_unchecked_capacity::<Runtime>(&weak),

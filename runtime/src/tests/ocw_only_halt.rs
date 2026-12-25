@@ -98,15 +98,16 @@ pub(super) fn signed(call: RuntimeCall, key: &ecdsa::Pair) -> UncheckedExtrinsic
 #[cfg(test)]
 mod retained_retry_admission {
     use super::*;
+    use frame_support::traits::Hooks;
     use frame_support::weights::Weight;
-    use frame_system::offchain::Signer;
+    use sp_core::offchain::{testing::PendingRequest, StorageKind};
     use sp_core::{crypto::KeyTypeId, ed25519, sr25519};
     use sp_keystore::{Error as KeystoreError, Keystore, KeystoreExt};
     use std::{collections::BTreeMap, str::FromStr};
 
-    // Real RuntimeCall wrappers are exercised below. Any key enumeration or
-    // signing access is a test failure, including before pool submission.
-    struct NoKeyAccess;
+    // Bootstrap discovers the peer by public key. Any attempt to sign or
+    // access a different key type fails the test.
+    struct PublicPeerOnly(ecdsa::Public);
 
     macro_rules! deny_key_access {
     ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
@@ -117,7 +118,11 @@ mod retained_retry_admission {
     };
 }
 
-    impl Keystore for NoKeyAccess {
+    impl Keystore for PublicPeerOnly {
+        fn ecdsa_public_keys(&self, key_type: KeyTypeId) -> Vec<ecdsa::Public> {
+            assert_eq!(key_type, eth_bridge::KEY_TYPE);
+            vec![self.0]
+        }
         deny_key_access! {
             fn sr25519_public_keys(key_type: KeyTypeId) -> Vec<sr25519::Public>;
             fn sr25519_generate_new(key_type: KeyTypeId, seed: Option<&str>) -> Result<sr25519::Public, KeystoreError>;
@@ -127,7 +132,6 @@ mod retained_retry_admission {
             fn ed25519_public_keys(key_type: KeyTypeId) -> Vec<ed25519::Public>;
             fn ed25519_generate_new(key_type: KeyTypeId, seed: Option<&str>) -> Result<ed25519::Public, KeystoreError>;
             fn ed25519_sign(key_type: KeyTypeId, public: &ed25519::Public, msg: &[u8]) -> Result<Option<ed25519::Signature>, KeystoreError>;
-            fn ecdsa_public_keys(key_type: KeyTypeId) -> Vec<ecdsa::Public>;
             fn ecdsa_generate_new(key_type: KeyTypeId, seed: Option<&str>) -> Result<ecdsa::Public, KeystoreError>;
             fn ecdsa_sign(key_type: KeyTypeId, public: &ecdsa::Public, msg: &[u8]) -> Result<Option<ecdsa::Signature>, KeystoreError>;
             fn ecdsa_sign_prehashed(key_type: KeyTypeId, public: &ecdsa::Public, msg: &[u8; 32]) -> Result<Option<ecdsa::Signature>, KeystoreError>;
@@ -138,14 +142,15 @@ mod retained_retry_admission {
     }
 
     #[test]
-    fn unrecognized_retained_runtime_calls_never_access_keys_nonce_pool_or_storage() {
+    fn unrecognized_retained_runtime_calls_are_retired_without_signing_or_submission() {
         let mut ext = sp_io::TestExternalities::default();
-        let (offchain, _) = sp_runtime::offchain::testing::TestOffchainExt::new();
+        let (offchain, rpc) = sp_runtime::offchain::testing::TestOffchainExt::new();
         let (pool, pool_state) = sp_runtime::offchain::testing::TestTransactionPoolExt::new();
         ext.register_extension(sp_core::offchain::OffchainDbExt::new(offchain.clone()));
         ext.register_extension(sp_core::offchain::OffchainWorkerExt::new(offchain));
         ext.register_extension(sp_core::offchain::TransactionPoolExt::new(pool));
-        ext.register_extension(KeystoreExt::new(NoKeyAccess));
+        let peer = keys().remove(0);
+        ext.register_extension(KeystoreExt::new(PublicPeerOnly(peer.public())));
         ext.execute_with(|| {
             let hash =
                 H256::from_str("d3a1de97f04701cbd06c9e2381ede26625470cf139beef9914c9af2a8169142b")
@@ -201,35 +206,81 @@ mod retained_retry_admission {
                     max_weight: Weight::zero(),
                 }),
             ];
-            // Merely constructing a signer enumerates no keys. The old generic
-            // fallback reached NoKeyAccess from resend for the Utility cases.
-            let fallback =
-                Signer::<Runtime, eth_bridge::offchain::crypto::TestAuthId>::any_account();
-            for call in calls {
+            let who = account(&peer);
+            eth_bridge::Peers::<Runtime>::insert(
+                0,
+                std::collections::BTreeSet::from([who.clone()]),
+            );
+            let set = |key: &[u8], value: &[u8]| {
+                sp_io::offchain::local_storage_set(StorageKind::PERSISTENT, key, value);
+            };
+            set(
+                eth_bridge::STORAGE_PEER_MARKER_KEY,
+                &peer.public().0.to_vec().encode(),
+            );
+            set(eth_bridge::STORAGE_SERIAL_SIGNING_GUARD_KEY, &[1]);
+            let chain = sp_io::storage::root(sp_runtime::StateVersion::V1);
+            let nonce = System::account_nonce(&who);
+            for (index, call) in calls.into_iter().enumerate() {
+                let height = (index as u32 + 1) * 1000;
                 let cache_hash = H256::repeat_byte(34);
-                let mut cached = eth_bridge::offchain::SignedTransactionData::<Runtime>::new(
+                let cached = eth_bridge::offchain::SignedTransactionData::<Runtime>::new(
                     cache_hash, None, call,
                 );
-                let saved = BTreeMap::from([(cache_hash, &cached)]).encode();
-                sp_io::offchain::local_storage_set(
-                    sp_core::offchain::StorageKind::PERSISTENT,
-                    eth_bridge::STORAGE_PENDING_TRANSACTIONS_KEY,
-                    &saved,
+                set(
+                    eth_bridge::STORAGE_FAILED_PENDING_TRANSACTIONS_KEY,
+                    &BTreeMap::from([(cache_hash, cached)]).encode(),
                 );
-                let original = cached.encode();
-                let chain = sp_io::storage::root(sp_runtime::StateVersion::V1);
-                let nonce = System::account_nonce(&id);
-                assert!(!cached.resend(&fallback));
-                assert_eq!(cached.encode(), original);
-                assert_eq!(System::account_nonce(&id), nonce);
-                assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), chain);
+                set(
+                    eth_bridge::STORAGE_SUB_TO_HANDLE_FROM_HEIGHT_KEY,
+                    &(height + 1).encode(),
+                );
+                let head = format!("{:#x}", H256::from_low_u64_be(u64::from(height)));
+                for (method, params, result) in [
+                    (
+                        "chain_getFinalizedHead",
+                        serde_json::Value::Null,
+                        serde_json::json!(head),
+                    ),
+                    (
+                        "chain_getHeader",
+                        serde_json::json!([head]),
+                        serde_json::json!({"number":format!("{height:#x}")}),
+                    ),
+                ] {
+                    rpc.write().expect_request(PendingRequest {
+                        method: "POST".into(),
+                        uri: "http://127.0.0.1:9954".into(),
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: format!(
+                            r#"{{"jsonrpc":"2.0","method":"{method}","params":{params},"id":0}}"#
+                        )
+                        .into_bytes(),
+                        response: Some(
+                            serde_json::to_vec(
+                                &serde_json::json!({"jsonrpc":"2.0","id":0,"result":result}),
+                            )
+                            .unwrap(),
+                        ),
+                        sent: true,
+                        ..Default::default()
+                    });
+                }
+                crate::EthBridge::offchain_worker(height);
                 assert_eq!(
                     sp_io::offchain::local_storage_get(
-                        sp_core::offchain::StorageKind::PERSISTENT,
-                        eth_bridge::STORAGE_PENDING_TRANSACTIONS_KEY
+                        StorageKind::PERSISTENT,
+                        eth_bridge::STORAGE_FAILED_PENDING_TRANSACTIONS_KEY
                     ),
-                    Some(saved)
+                    Some(vec![0])
                 );
+                assert!(sp_io::offchain::local_storage_get(
+                    StorageKind::PERSISTENT,
+                    eth_bridge::STORAGE_PENDING_TRANSACTIONS_KEY
+                )
+                .is_none());
+                assert_eq!(System::account_nonce(&who), nonce);
+                assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), chain);
                 assert!(pool_state.read().transactions.is_empty());
             }
         });

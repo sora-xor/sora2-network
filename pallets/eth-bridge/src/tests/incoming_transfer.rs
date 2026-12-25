@@ -1419,9 +1419,14 @@ fn ocw_should_handle_incoming_request() {
         ]);
         log.data = data.into();
         log.removed = Some(false);
+        log.block_number = Some(0u64.into());
+        log.block_hash = Some(types::H256::repeat_byte(1));
+        log.transaction_hash = Some(types::H256(tx_hash.0));
+        log.transaction_index = Some(0.into());
         let receipt = TransactionReceipt {
             transaction_hash: types::H256(tx_hash.0),
-            block_number: Some(0u64.into()),
+            block_hash: log.block_hash,
+            block_number: log.block_number,
             to: Some(types::H160(
                 crate::BridgeContractAddress::<Runtime>::get(net_id).0,
             )),
@@ -1493,8 +1498,12 @@ fn ocw_should_not_register_pending_incoming_request() {
         log.removed = Some(false);
         let block_number = CONFIRMATION_INTERVAL.into();
         log.block_number = Some(block_number);
+        log.block_hash = Some(types::H256::repeat_byte(1));
+        log.transaction_hash = Some(types::H256(tx_hash.0));
+        log.transaction_index = Some(0.into());
         let receipt = TransactionReceipt {
             transaction_hash: types::H256(tx_hash.0),
+            block_hash: log.block_hash,
             block_number: Some(block_number),
             to: Some(types::H160(
                 crate::BridgeContractAddress::<Runtime>::get(net_id).0,
@@ -1563,7 +1572,10 @@ fn ocw_should_import_incoming_request() {
             frame_system::Pallet::<Runtime>::block_number() + 1,
             true,
         );
-        state.push_response([log]);
+        log.block_hash = Some(types::H256::repeat_byte(1));
+        log.log_index = Some(0.into());
+        state.push_response([log.clone()]);
+        state.push_response(crate::tests::mock::receipt_for_log(&log));
         // "Wait" `CONFIRMATION_INTERVAL` blocks on sidechain.
         state.run_next_offchain_with_params(
             CONFIRMATION_INTERVAL,
@@ -1600,7 +1612,7 @@ fn ocw_should_import_incoming_request_raw_response() {
     let (mut ext, mut state) = builder.build();
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
-        let block_num = 8416395;
+        let block_num = 0x808b3b;
         state.run_next_offchain_with_params(block_num, frame_system::Pallet::<Runtime>::block_number() + 1,true);
         let raw_response = r#"{
 "jsonrpc": "2.0",
@@ -1622,6 +1634,9 @@ fn ocw_should_import_incoming_request_raw_response() {
   ]
 }"#;
         state.push_response_raw(raw_response.as_bytes().to_owned());
+        let response: serde_json::Value = serde_json::from_str(raw_response).unwrap();
+        let log: Log = serde_json::from_value(response["result"][0].clone()).unwrap();
+        state.push_response(crate::tests::mock::receipt_for_log(&log));
         // "Wait" `CONFIRMATION_INTERVAL` blocks on sidechain.
         state.run_next_offchain_with_params(
             block_num + CONFIRMATION_INTERVAL,

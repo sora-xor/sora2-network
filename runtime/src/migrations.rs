@@ -53,9 +53,15 @@ pub type Migrations = (
     pallet_polkamarkt::migrations::v6::Migrate<crate::Runtime>,
     pallet_polkamarkt::migrations::v7::Migrate<crate::Runtime>,
     SeedBridgeHaltGuardians,
+    eth_bridge::peer_repair::RepairMainnetPeerBindings<crate::Runtime>,
+    eth_bridge::cutover::SnapshotPendingHashi<crate::Runtime>,
 );
 
-pub type MultiBlockMigrations = (eth_bridge::migration::AccountRequestsV3ToV4<crate::Runtime>,);
+pub type MultiBlockMigrations = (
+    eth_bridge::migration::AccountRequestsV3ToV4<crate::Runtime>,
+    crate::liberland_history::RegisterHistoricalLiberlandBatches,
+    eth_bridge::cutover::MigratePendingHashi<crate::Runtime>,
+);
 
 #[cfg(feature = "try-runtime")]
 fn decode_storage_version(
@@ -312,7 +318,9 @@ fn queue_ethereum_xor_thischain_add_asset() -> Weight {
         mark_ethereum_xor_thischain_add_asset_queued();
         weight.saturating_accrue(db_weight.writes(1));
     }
-    weight.saturating_add(common::weights::constants::EXTRINSIC_FIXED_WEIGHT)
+    weight
+        .saturating_add(common::weights::constants::EXTRINSIC_FIXED_WEIGHT)
+        .saturating_add(crate::EthBridge::signing_commitment_weight(0))
 }
 
 #[cfg(feature = "try-runtime")]

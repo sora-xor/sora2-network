@@ -83,7 +83,7 @@ pub struct Cli {
 
     /// Schedule deposit blocks and optionally follow new deposits alongside historical replay.
     /// SHA-256 of bridge/priority-scan.json. Requires an explicitly enabled worker.
-    /// While armed, HASHI signing/retries require the pinned contract and spec 142.
+    /// While armed, Hashi signing and retries require the pinned contract and scanner code.
     /// Retire a stale plan by removing this option on a reviewed worker restart.
     #[clap(long, value_name = "SHA256")]
     pub bridge_priority_scan: Option<sp_core::H256>,

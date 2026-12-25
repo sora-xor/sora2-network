@@ -47,8 +47,32 @@ mod test;
 
 pub use pallet::*;
 
+/// Record provenance only after verification and dispatch of a native source message.
+pub trait DeliveryObserver {
+    fn delivered(
+        network: bridge_types::SubNetworkId,
+        commitment: bridge_types::H256,
+        id: bridge_types::H256,
+        payload: &[u8],
+    );
+    fn weight(messages: u32) -> frame_support::weights::Weight;
+}
+impl DeliveryObserver for () {
+    fn delivered(
+        _: bridge_types::SubNetworkId,
+        _: bridge_types::H256,
+        _: bridge_types::H256,
+        _: &[u8],
+    ) {
+    }
+    fn weight(_: u32) -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
+
 #[frame_support::pallet]
 pub mod pallet {
+    use super::DeliveryObserver;
     use super::*;
     use bridge_types::GenericNetworkId;
     use frame_support::pallet_prelude::*;
@@ -86,6 +110,7 @@ pub mod pallet {
 
         /// Reserve room for at most one protocol response per incoming message
         /// before consuming its nonce. The runtime must account for queued output.
+        type DeliveryObserver: DeliveryObserver;
         type ResponseCapacity: frame_support::traits::Contains<(SubNetworkId, u32)>;
 
         /// Weight information for extrinsics in this pallet
@@ -237,6 +262,10 @@ pub mod pallet {
                 // Signed admission may verify in validation, preparation and dispatch.
                 // Keep a conservative bound until new submission benchmarks are collected.
                 .saturating_mul(3)
+                .saturating_add(T::DeliveryObserver::weight(match commitment {
+                    bridge_types::GenericCommitment::Sub(batch) => batch.messages.len() as u32,
+                    _ => 0,
+                }))
         }
     }
 
@@ -265,6 +294,7 @@ pub mod pallet {
             // Verify batch nonce
             Self::update_channel_nonce(network_id, sub_commitment.nonce)?;
 
+            let commitment_hash = sub_commitment.hash();
             let mut outcome = if sub_commitment.messages.is_empty() {
                 MessageDispatchOutcome::Failed
             } else {
@@ -287,6 +317,12 @@ pub mod pallet {
                 {
                     outcome = MessageDispatchOutcome::Failed;
                 }
+                T::DeliveryObserver::delivered(
+                    network_id,
+                    commitment_hash,
+                    message_id.hash(),
+                    &message.payload,
+                );
             }
             // Local failure consumes the authenticated batch nonce and remains free.
             let _ = outcome;

@@ -39,15 +39,12 @@ use frame_support::__private::log::{debug, error};
 use frame_support::sp_runtime::offchain::storage::StorageValueRef;
 use frame_support::sp_runtime::traits::{BlockNumberProvider, IdentifyAccount, Saturating};
 use frame_support::sp_runtime::RuntimeAppPublic;
-use frame_support::traits::{GetCallMetadata, GetCallName, IsSubType};
+use frame_support::traits::{GetCallIndex, GetCallName, IsSubType};
 use frame_support::{ensure, fail};
-#[cfg(test)]
-use frame_system::offchain::SignMessage;
 use frame_system::offchain::{
-    Account, AppCrypto, CreateSignedTransaction, CreateTransactionBase, SendSignedTransaction,
-    Signer,
+    Account, AppCrypto, CreateSignedTransaction, CreateTransactionBase, Signer,
 };
-use sp_core::{ecdsa, ByteArray, H256};
+use sp_core::H256;
 use sp_io::hashing::blake2_256;
 use sp_runtime::DispatchError;
 use sp_std::collections::btree_map::BTreeMap;
@@ -82,143 +79,97 @@ impl<T: Config> SignedTransactionData<T> {
         }
     }
 
-    /// Creates a `SignedTransactionData` from a Call.
-    ///
-    /// NOTE: this function should be called *only* after a `Signer::send_signed_transaction`
-    /// success result.
-    pub fn from_local_call<LocalCall: Clone + Encode + Into<Call<T>>>(
-        call: LocalCall,
-        account: &Account<T>,
-        submitted_at: Option<BlockNumber<T>>,
-    ) -> Option<Self>
-    where
-        T: CreateSignedTransaction<LocalCall>,
-    {
-        let overarching_call: Call<T> = call.clone().into();
-        let account_data = frame_system::Account::<T>::get(&account.id);
-        let nonce = if submitted_at.is_some() {
-            account_data.nonce.saturating_sub(1u32.into())
-        } else {
-            account_data.nonce
-        };
-        let xt = <T as CreateSignedTransaction<LocalCall>>::create_signed_transaction::<T::PeerId>(
-            <T as CreateTransactionBase<LocalCall>>::RuntimeCall::from(call.clone()),
-            account.public.clone(),
-            account.id.clone(),
-            nonce,
-        )?;
-        let vec = xt.encode();
-        // TODO (optimize): consider skipping the hash calculation if the extrinsic weren't submitted.
-        let ext_hash = H256(blake2_256(&vec));
-        Some(Self::new(ext_hash, submitted_at, overarching_call))
+    pub(super) fn retry_counter_key(&self) -> sp_std::vec::Vec<u8> {
+        format!(
+            "eth-bridge-ocw::rebuild-retries-{:?}",
+            H256(self.call.using_encoded(blake2_256))
+        )
+        .into_bytes()
     }
 
-    /// Re-sends a recognized current-peer bridge protocol call. Unknown wrappers
-    /// and missing/undecodable stored calls are retained without key use. The
-    /// legacy argument remains for API compatibility, never as signing authority.
-    pub fn resend(&mut self, _signer: &Signer<T, T::PeerId>) -> bool
-    where
-        T: CreateSignedTransaction<Call<T>>,
-    {
-        debug!(
-            "Re-sending signed transaction: {:?}",
-            self.call.get_call_metadata()
-        );
-        let protocol_signer = match Pallet::<T>::signer_for_protocol_call(&self.call) {
-            Ok(Some(signer)) => signer,
-            Ok(None) => {
-                error!("Retaining unrecognized cached call without bridge-key signing");
-                return false;
+    /// Treat a persisted transaction as a hint to its producer. Its signed call may
+    /// describe an old receipt, ABI domain, peer set, or runtime call encoding.
+    pub(crate) fn reschedule(&self) {
+        if let Some(
+            call @ crate::Call::approve_request {
+                network_id, hash, ..
+            },
+        ) = <Call<T> as IsSubType<crate::Call<T>>>::is_sub_type(&self.call)
+        {
+            if Pallet::<T>::ensure_protocol_not_quarantined(call).is_ok() {
+                Pallet::<T>::reschedule_queued_request(*network_id, *hash);
             }
-            Err(error) => {
-                error!(
-                    "No authorized local bridge key available for retry: {:?}",
-                    error
-                );
-                return false;
+        } else if let Ok((id, inner)) = Pallet::<T>::bridge_multisig_call(&self.call) {
+            if let Some(call) = inner.is_sub_type() {
+                if Pallet::<T>::ensure_protocol_not_quarantined(call).is_ok()
+                    && Pallet::<T>::peer_protocol_network(call)
+                        .and_then(Pallet::<T>::bridge_account)
+                        .as_ref()
+                        == Some(id)
+                {
+                    Pallet::<T>::reschedule_incoming_call(call);
+                }
             }
-        };
-        let result = Pallet::<T>::send_signed_transaction(&protocol_signer, &self.call);
-
-        if let Some((account, res)) = result {
-            let submitted_at = if res.is_err() {
-                None
-            } else {
-                Some(frame_system::Pallet::<T>::current_block_number())
-            };
-            if let Some(signed_transaction_data) =
-                SignedTransactionData::from_local_call(self.call.clone(), &account, submitted_at)
-            {
-                *self = signed_transaction_data;
-                res.is_ok()
-            } else {
-                error!(
-                    "[{:?}] Failed to reconstruct signed transaction after re-send",
-                    account.id
-                );
-                false
-            }
-        } else {
-            false
         }
     }
 }
 
 impl<T: Config> Pallet<T> {
-    /// Select a live peer for the call's network. Cached outgoing approvals must also keep
-    /// the key embedded in their signed payload; another peer cannot re-sign that payload.
-    /// Non-protocol calls retain the generic helper's caller-selected signer behavior.
-    fn signer_for_protocol_call(call: &Call<T>) -> Result<Option<Signer<T, T::PeerId>>, Error<T>> {
-        if let Some(protocol) = <Call<T> as IsSubType<crate::Call<T>>>::is_sub_type(call) {
-            Self::ensure_protocol_not_quarantined(protocol)?;
-            let Some(network) = Self::peer_protocol_network(protocol) else {
-                return Ok(None);
-            };
-            let required_public = match protocol {
-                crate::Call::approve_request { ocw_public, .. } => Some(ocw_public),
-                _ => None,
-            };
-            let multisig = if matches!(protocol, crate::Call::cancel_pending_multisig { .. }) {
-                Some(Self::bridge_account(network).ok_or(Error::<T>::UnknownNetwork)?)
-            } else {
-                None
-            };
-            return Self::network_signer(network, multisig.as_ref(), required_public).map(Some);
-        }
+    /// The Hashi call indices an OCW may sign inside either full-call multisig wrapper.
+    pub fn is_ocw_multisig_call_index(index: u8) -> bool {
+        crate::Call::<T>::get_call_indices()
+            .iter()
+            .zip(crate::Call::<T>::get_call_names())
+            .any(|(entry, name)| {
+                *entry == index
+                    && matches!(
+                        *name,
+                        "register_incoming_request"
+                            | "import_incoming_request"
+                            | "finalize_incoming_request"
+                            | "abort_request"
+                    )
+            })
+    }
 
-        let Some(multisig) = <Call<T> as IsSubType<bridge_multisig::Call<T>>>::is_sub_type(call)
-        else {
-            return Ok(None);
-        };
-        let (id, inner) = match multisig {
-            bridge_multisig::Call::as_multi_threshold_1 { id, call, .. } => {
-                (id, Some(call.as_ref().clone()))
+    /// Only the two full-call wrappers produced by this worker can authorize
+    /// a multisig action. Decode the runtime enum, including its pallet tag.
+    fn bridge_multisig_call(call: &Call<T>) -> Result<(&T::AccountId, Call<T>), Error<T>> {
+        match <Call<T> as IsSubType<bridge_multisig::Call<T>>>::is_sub_type(call) {
+            Some(bridge_multisig::Call::as_multi_threshold_1 { id, call, .. }) => {
+                Ok((id, call.as_ref().clone()))
             }
-            bridge_multisig::Call::as_multi { id, call, .. } => (
-                id,
-                bridge_multisig::Pallet::<T>::decode_call(&blake2_256(call), Some(call)),
-            ),
-            bridge_multisig::Call::approve_as_multi { id, call_hash, .. } => (
-                id,
-                bridge_multisig::Pallet::<T>::decode_call(call_hash, None),
-            ),
-            _ => return Ok(None),
-        };
-        let Some(inner) = inner else {
-            return Ok(None);
-        };
-        let Some(protocol) = <Call<T> as IsSubType<crate::Call<T>>>::is_sub_type(&inner) else {
-            return Ok(None);
-        };
+            Some(bridge_multisig::Call::as_multi { id, call, .. }) => {
+                let inner =
+                    bridge_multisig::Pallet::<T>::decode_call(&blake2_256(call), Some(call))
+                        .ok_or(Error::<T>::Forbidden)?;
+                Ok((id, inner))
+            }
+            _ => Err(Error::<T>::Forbidden),
+        }
+    }
+
+    fn signer_for_protocol_call(call: &Call<T>) -> Result<Signer<T, T::PeerId>, Error<T>> {
+        if let Some(crate::Call::cancel_pending_multisig { network_id, .. }) =
+            <Call<T> as IsSubType<crate::Call<T>>>::is_sub_type(call)
+        {
+            let id = Self::bridge_account(*network_id).ok_or(Error::<T>::UnknownNetwork)?;
+            return Self::network_signer(*network_id, &id);
+        }
+        let (id, inner) = Self::bridge_multisig_call(call)?;
+        let protocol = <Call<T> as IsSubType<crate::Call<T>>>::is_sub_type(&inner)
+            .ok_or(Error::<T>::Forbidden)?;
+        ensure!(
+            Self::is_ocw_multisig_call_index(protocol.get_call_index()),
+            Error::<T>::Forbidden
+        );
         Self::ensure_protocol_not_quarantined(protocol)?;
-        let Some(network) = Self::peer_protocol_network(protocol) else {
-            return Ok(None);
-        };
+        let network = Self::peer_protocol_network(protocol).ok_or(Error::<T>::Forbidden)?;
         ensure!(
             Self::bridge_account(network).as_ref() == Some(id),
             Error::<T>::UnknownNetwork
         );
-        Self::network_signer(network, Some(id), None).map(Some)
+        Self::network_signer(network, id)
     }
 
     fn ensure_protocol_not_quarantined(call: &crate::Call<T>) -> Result<(), Error<T>> {
@@ -226,7 +177,7 @@ impl<T: Config> Pallet<T> {
             crate::Call::approve_request {
                 network_id, hash, ..
             } => {
-                crate::recovery::ensure_outgoing_active::<T>(*network_id, *hash)?;
+                Self::ensure_val_approval_or_settlement(*network_id, *hash)?;
                 let request = crate::Requests::<T>::get(network_id, hash)
                     .ok_or(Error::<T>::UnknownRequest)?;
                 ensure!(
@@ -274,33 +225,21 @@ impl<T: Config> Pallet<T> {
 
     fn network_signer(
         network: T::NetworkId,
-        multisig: Option<&T::AccountId>,
-        required_public: Option<&ecdsa::Public>,
+        multisig: &T::AccountId,
     ) -> Result<Signer<T, T::PeerId>, Error<T>> {
         let peers = Self::peers(network);
-        let signatories = multisig
-            .map(|id| bridge_multisig::Accounts::<T>::get(id).ok_or(Error::<T>::UnknownNetwork))
-            .transpose()?;
+        let signatories =
+            bridge_multisig::Accounts::<T>::get(multisig).ok_or(Error::<T>::UnknownNetwork)?;
         let public_keys =
             <T::PeerId as AppCrypto<T::Public, T::Signature>>::RuntimeAppPublic::all()
                 .into_iter()
                 .filter_map(|key| {
-                    if required_public
-                        .map(|required| key.to_raw_vec() != required.to_raw_vec())
-                        .unwrap_or(false)
-                    {
-                        return None;
-                    }
                     let generic =
                         <T::PeerId as AppCrypto<T::Public, T::Signature>>::GenericPublic::from(key);
                     let public: T::Public = generic.into();
                     let account = public.clone().into_account();
-                    (peers.contains(&account)
-                        && signatories
-                            .as_ref()
-                            .map(|members| members.is_signatory(&account))
-                            .unwrap_or(true))
-                    .then_some(public)
+                    (peers.contains(&account) && signatories.is_signatory(&account))
+                        .then_some(public)
                 })
                 .collect();
         let signer = Signer::<T, T::PeerId>::any_account().with_filter(public_keys);
@@ -308,6 +247,7 @@ impl<T: Config> Pallet<T> {
         Ok(signer)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_signer() -> Result<Signer<T, T::PeerId>, Error<T>> {
         let signer = Signer::<T, T::PeerId>::any_account();
         if !signer.can_sign() {
@@ -340,20 +280,12 @@ impl<T: Config> Pallet<T> {
         T: CreateSignedTransaction<LocalCall>,
         LocalCall: Clone + GetCallName + Encode + Into<<T as Config>::RuntimeCall>,
     {
-        let signer = Self::signer_for_protocol_call(&call.clone().into())?
-            .map(Ok)
-            .unwrap_or_else(Self::get_signer)?;
+        let signer = Self::signer_for_protocol_call(&call.clone().into())?;
         debug!("Sending signed transaction: {}", call.get_call_name());
         let result = Self::send_signed_transaction(&signer, &call);
 
         match result {
             Some((account, res)) => {
-                let retry_cached = Self::add_pending_extrinsic(call, &account, res.is_ok());
-                // Pool acceptance alone does not survive a restart. Keep the
-                // scanner on this deposit until its retry record is durable.
-                if !retry_cached {
-                    return Err(Error::<T>::FailedToSignMessage);
-                }
                 if let Err(e) = res {
                     error!(
                         "[{:?}] Failed to send signed transaction: {:?}",
@@ -451,15 +383,7 @@ impl<T: Config> Pallet<T> {
         Self::send_multisig_transaction(abort_request_call, timepoint, network_id)
     }
 
-    pub(crate) fn add_pending_extrinsic<LocalCall>(
-        call: LocalCall,
-        account: &Account<T>,
-        added_to_pool: bool,
-    ) -> bool
-    where
-        T: CreateSignedTransaction<LocalCall>,
-        LocalCall: Clone + GetCallName + Encode + Into<<T as Config>::RuntimeCall>,
-    {
+    fn cache_submission(signed_transaction_data: SignedTransactionData<T>) {
         let mut s_signed_txs = StorageValueRef::persistent(STORAGE_PENDING_TRANSACTIONS_KEY);
         let mut transactions =
             get_storage_value_or_clear::<BTreeMap<H256, SignedTransactionData<T>>>(
@@ -467,26 +391,14 @@ impl<T: Config> Pallet<T> {
                 "pending transactions",
             )
             .unwrap_or_default();
-        let submitted_at = if !added_to_pool {
-            None
-        } else {
-            Some(frame_system::Pallet::<T>::current_block_number())
-        };
-        let Some(signed_transaction_data) =
-            SignedTransactionData::from_local_call(call, account, submitted_at)
-        else {
-            error!(
-                "[{:?}] Failed to cache signed transaction for retry",
-                account.id
-            );
-            return false;
-        };
+        if signed_transaction_data.submitted_at.is_some() {
+            StorageValueRef::persistent(&signed_transaction_data.retry_counter_key()).clear();
+        }
         transactions.insert(
             signed_transaction_data.extrinsic_hash,
             signed_transaction_data,
         );
         s_signed_txs.set(&transactions);
-        true
     }
 
     /// Sends a multisig transaction to register the parsed (from pre-incoming) incoming request.
@@ -500,25 +412,46 @@ impl<T: Config> Pallet<T> {
         Self::send_multisig_transaction(register_call, timepoint, network_id)
     }
 
-    pub(crate) fn send_signed_transaction<LocalCall: Clone>(
+    /// Submit and track the exact signed bytes. Recreating an extrinsic to
+    /// obtain its hash assumes a deterministic signer and identical nonce/era.
+    pub(super) fn send_signed_transaction<LocalCall: Clone + Into<Call<T>>>(
         signer: &Signer<T, T::PeerId>,
         call: &LocalCall,
-    ) -> <Signer<T, T::PeerId> as SendSignedTransaction<T, T::PeerId, LocalCall>>::Result
+    ) -> Option<(Account<T>, Result<(), ()>)>
     where
         T: CreateSignedTransaction<LocalCall>,
     {
-        #[cfg(test)]
-        let result = {
-            if T::Mock::should_fail_send_signed_transaction() {
-                signer
-                    .sign_message(&[])
-                    .map(|(account_id, _)| (account_id, Err(())))
+        signer.accounts_from_keys().find_map(|account| {
+            let mut account_data = frame_system::Account::<T>::get(&account.id);
+            let xt =
+                <T as CreateSignedTransaction<LocalCall>>::create_signed_transaction::<T::PeerId>(
+                    <T as CreateTransactionBase<LocalCall>>::RuntimeCall::from(call.clone()),
+                    account.public.clone(),
+                    account.id.clone(),
+                    account_data.nonce,
+                )?;
+            let bytes = xt.encode();
+            let hash = H256(blake2_256(&bytes));
+            #[cfg(test)]
+            let result = if T::Mock::should_fail_send_signed_transaction() {
+                Err(())
             } else {
-                signer.send_signed_transaction(|_acc| call.clone())
-            }
-        };
-        #[cfg(not(test))]
-        let result = signer.send_signed_transaction(|_acc| call.clone());
-        result
+                sp_io::offchain::submit_transaction(bytes)
+            };
+            #[cfg(not(test))]
+            let result = sp_io::offchain::submit_transaction(bytes);
+            let submitted_at = result.is_ok().then(|| {
+                // Match FRAME's offchain nonce handling for subsequent calls in this worker.
+                account_data.nonce = account_data.nonce.saturating_add(1u32.into());
+                frame_system::Account::<T>::insert(&account.id, account_data);
+                frame_system::Pallet::<T>::current_block_number()
+            });
+            Self::cache_submission(SignedTransactionData::<T>::new(
+                hash,
+                submitted_at,
+                call.clone(),
+            ));
+            Some((account, result))
+        })
     }
 }

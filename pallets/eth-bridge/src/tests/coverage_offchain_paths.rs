@@ -31,6 +31,134 @@ pub(super) fn outgoing() -> OutgoingRequest<Runtime> {
     })
 }
 
+pub(super) fn registered_outgoing() -> H256 {
+    let sender = get_account_id_from_seed::<sp_core::sr25519::Public>("Alice");
+    Assets::mint_to(&common::XOR.into(), &sender, &sender, 100).unwrap();
+    assert_ok!(EthBridge::transfer_to_sidechain(
+        RuntimeOrigin::signed(sender),
+        common::XOR.into(),
+        H160::repeat_byte(3),
+        100,
+        ETH_NETWORK_ID,
+    ));
+    crate::tests::last_outgoing_request(ETH_NETWORK_ID)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn outgoing_approval_requires_matching_finalized_state_for_this_peer() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let hash = registered_outgoing();
+        let finalized = mock_finalized_head(1);
+        System::set_block_number(2);
+        let peer = EthBridge::get_keystore_accounts().pop().unwrap();
+        let digest = EthBridge::outgoing_approval_digest(0, hash, &peer).unwrap();
+        let request_args = types::Bytes((0u32, hash, peer).encode());
+
+        // Absent, differently authorized, and trailing bytes all hold the signature.
+        let mut trailing = Some(digest).encode();
+        trailing.push(0);
+        for bytes in [
+            None::<[u8; 32]>.encode(),
+            Some([1u8; 32]).encode(),
+            trailing,
+        ] {
+            push_global_json_rpc_response(types::Bytes(bytes));
+            assert_eq!(
+                EthBridge::handle_outgoing_request(0, hash, finalized),
+                Err(Error::FinalizedApprovalUnavailable)
+            );
+            assert!(state.pool_state.read().transactions.is_empty());
+            assert!(state.pending_txs().is_empty());
+        }
+        push_global_json_rpc_response(types::Bytes(Some(digest).encode()));
+        assert_ok!(EthBridge::handle_outgoing_request(0, hash, finalized));
+        let requests = state.http_requests();
+        assert_eq!(requests.len(), 4);
+        for request in requests {
+            assert_eq!(request["method"], "state_call");
+            assert_eq!(
+                request["params"],
+                serde_json::json!([
+                    "EthBridgeSigningApi_outgoing_approval_digest",
+                    request_args,
+                    finalized.hash
+                ])
+            );
+        }
+        assert_eq!(state.pool_state.read().transactions.len(), 1);
+    });
+}
+
+#[test]
+fn outgoing_approval_holds_changed_or_uncommitted_requests_even_at_finality() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let hash = registered_outgoing();
+        let finalized = mock_finalized_head(1);
+        let peer = EthBridge::get_keystore_accounts().pop().unwrap();
+        let contract = EthBridge::bridge_contract_address(0);
+        let expected = EthBridge::outgoing_approval_digest(0, hash, &peer).unwrap();
+
+        // A configuration change in the registration block is visible to both
+        // the worker and finality. The registration-time commitment still wins.
+        crate::BridgeContractAddress::<Runtime>::insert(0, H160::repeat_byte(0x57));
+        assert_eq!(EthBridge::outgoing_approval_digest(0, hash, &peer), None);
+        assert_eq!(
+            EthBridge::handle_outgoing_request(0, hash, finalized),
+            Err(Error::FinalizedApprovalUnavailable)
+        );
+        crate::BridgeContractAddress::<Runtime>::insert(0, contract);
+        assert_eq!(
+            EthBridge::outgoing_approval_digest(0, hash, &peer),
+            Some(expected)
+        );
+
+        crate::OutgoingSigningDigests::<Runtime>::remove(0, hash);
+        assert_eq!(EthBridge::outgoing_approval_digest(0, hash, &peer), None);
+        assert_eq!(
+            EthBridge::handle_outgoing_request(0, hash, finalized),
+            Err(Error::FinalizedApprovalUnavailable)
+        );
+        assert!(state.pool_state.read().transactions.is_empty());
+        assert!(state.http_requests().is_empty());
+    });
+}
+
+#[test]
+fn outgoing_approval_rejects_unknown_or_unrelated_finalized_head() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let hash = registered_outgoing();
+        let old_head = mock_finalized_head(1);
+        System::set_block_number(2);
+        for head in [
+            FinalizedHead {
+                hash: H256::repeat_byte(2),
+                ..old_head
+            },
+            FinalizedHead {
+                number: 3,
+                ..old_head
+            },
+        ] {
+            assert_eq!(
+                EthBridge::handle_outgoing_request(0, hash, head),
+                Err(Error::FinalizedApprovalUnavailable)
+            );
+        }
+        frame_system::BlockHash::<Runtime>::remove(old_head.number);
+        assert_eq!(
+            EthBridge::handle_outgoing_request(0, hash, old_head),
+            Err(Error::FinalizedApprovalUnavailable)
+        );
+        assert!(state.pool_state.read().transactions.is_empty());
+        assert!(state.http_requests().is_empty());
+    });
+}
+
 pub(super) fn deposit_log(hash: H256) -> Log {
     Log {
         address: types::H160(EthBridge::bridge_contract_address(0).0),
@@ -50,6 +178,8 @@ pub(super) fn deposit_log(hash: H256) -> Log {
         transaction_hash: Some(types::H256(hash.0)),
         block_number: Some(5.into()),
         transaction_index: Some(0.into()),
+        block_hash: Some(types::H256::repeat_byte(1)),
+        log_index: Some(0.into()),
         ..Default::default()
     }
 }
@@ -90,9 +220,37 @@ fn substrate_cursor_survives_unavailable_block_and_rejects_corruption() {
         push_global_json_rpc_response(H256::zero());
         push_global_json_rpc_response(header(10));
         push_global_http_failure();
-        assert_eq!(EthBridge::handle_substrate(), Ok(10));
+        assert_eq!(
+            EthBridge::handle_substrate().map(|head| head.number),
+            Ok(10)
+        );
         assert_eq!(cursor.get::<u64>().unwrap(), Some(8));
     });
+}
+
+#[test]
+fn scanned_deposits_must_be_inside_the_confirmed_query_range() {
+    for recovery_active in [false, true] {
+        let (mut ext, state) = ExtBuilder::default().build();
+        ext.execute_with(|| {
+            if recovery_active {
+                sp_io::storage::set(common::recovery::POLICY_STORAGE_KEY, &[1]);
+            }
+            for height in [4u64, 8] {
+                let mut log = deposit_log(H256::repeat_byte(9));
+                log.block_number = Some(height.into());
+                push_global_json_rpc_response(vec![log]);
+                let mut cursor = 5;
+                assert_eq!(
+                    EthBridge::handle_logs(5, 7, &mut cursor, ETH_NETWORK_ID),
+                    Err(Error::JsonDeserializationError)
+                );
+                assert_eq!(cursor, 5);
+                assert!(state.pool_state.read().transactions.is_empty());
+            }
+            assert_eq!(state.http_requests().len(), 2);
+        });
+    }
 }
 
 #[test]
@@ -172,15 +330,16 @@ fn cancellation_handler_never_signs_receipt_based_refunds() {
 }
 
 #[test]
-fn failed_multisig_queue_retries_stored_call_and_ignores_non_imports() {
+fn failed_multisig_queue_rebuilds_import_from_its_source_block() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         let id = EthBridge::bridge_account(0).unwrap();
         let hash = H256::repeat_byte(40);
+        let at = bridge_multisig::Pallet::<Runtime>::sidechain_timepoint(33, 0);
         let load = LoadIncomingRequest::Transaction(LoadIncomingTransactionRequest::new(
             alice(),
             hash,
-            Default::default(),
+            at,
             IncomingTransactionRequestKind::Transfer,
             0,
         ));
@@ -191,7 +350,7 @@ fn failed_multisig_queue_retries_stored_call_and_ignores_non_imports() {
         .into();
         let retry = bridge_multisig::Call::<Runtime>::as_multi {
             id: id.clone(),
-            maybe_timepoint: None,
+            maybe_timepoint: Some(at),
             call: inner.encode(),
             store_call: true,
             max_weight: Weight::zero(),
@@ -210,7 +369,7 @@ fn failed_multisig_queue_retries_stored_call_and_ignores_non_imports() {
         };
         let unsupported = bridge_multisig::Call::<Runtime>::approve_as_multi {
             id,
-            maybe_timepoint: None,
+            maybe_timepoint: Some(at),
             call_hash: [1; 32],
             max_weight: Weight::zero(),
         };
@@ -230,14 +389,11 @@ fn failed_multisig_queue_retries_stored_call_and_ignores_non_imports() {
         ]);
         let storage = StorageValueRef::persistent(STORAGE_FAILED_PENDING_TRANSACTIONS_KEY);
         storage.set(&failed);
+        let cursor = StorageValueRef::persistent(b"eth-bridge-ocw::eth-to-handle-from-height-0");
+        cursor.set(&40u64);
         EthBridge::handle_failed_transactions_queue();
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
-        assert_eq!(state.failed_pending_txs().len(), 3);
-        crate::RequestStatuses::<Runtime>::insert(0, hash, RequestStatus::Pending);
-        EthBridge::handle_failed_transactions_queue();
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
-        assert_eq!(state.failed_pending_txs().len(), 2);
-        assert!(!state.failed_pending_txs().contains_key(&hash));
+        assert_eq!(cursor.get::<u64>().unwrap(), Some(33));
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
@@ -249,20 +405,13 @@ fn missing_signing_key_prevents_outgoing_approval_retry_and_hook_bootstrap() {
         let request = outgoing();
         let hash = OffchainRequest::outgoing(request.clone()).hash();
         assert_eq!(
-            EthBridge::handle_outgoing_request(request, hash),
+            EthBridge::handle_outgoing_request(0, hash, mock_finalized_head(1)),
             Err(Error::NoLocalAccountForSigning)
         );
         assert!(matches!(
             EthBridge::get_signer(),
             Err(Error::NoLocalAccountForSigning)
         ));
-        let mut cached = SignedTransactionData::<Runtime>::new(
-            hash,
-            None,
-            frame_system::Call::<Runtime>::remark { remark: vec![] },
-        );
-        let signer = Signer::<Runtime, crate::offchain::crypto::TestAuthId>::any_account();
-        assert!(!cached.resend(&signer));
         <EthBridge as Hooks<BlockNumber>>::offchain_worker(1);
         assert_eq!(
             StorageValueRef::persistent(crate::STORAGE_BOOTSTRAP_READY_KEY)
@@ -288,10 +437,10 @@ fn non_peer_key_cannot_approve_or_bootstrap_any_network() {
         let request = outgoing();
         let hash = OffchainRequest::outgoing(request.clone()).hash();
         assert_eq!(
-            EthBridge::handle_outgoing_request(request, hash),
+            EthBridge::handle_outgoing_request(0, hash, mock_finalized_head(1)),
             Err(Error::NoLocalAccountForSigning)
         );
-        EthBridge::handle_network(0, 1);
+        EthBridge::handle_network(0, mock_finalized_head(1));
         <EthBridge as Hooks<BlockNumber>>::offchain_worker(1);
         assert_eq!(
             StorageValueRef::persistent(crate::STORAGE_BOOTSTRAP_READY_KEY)
@@ -439,7 +588,7 @@ fn legacy_xor_guard_and_missing_multisig_account_fail_without_http() {
 }
 
 #[test]
-fn protocol_signer_selection_distinguishes_stored_bridge_and_generic_calls() {
+fn protocol_signer_requires_an_explicit_full_bridge_call() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         let id = EthBridge::bridge_account(0).unwrap();
@@ -449,36 +598,49 @@ fn protocol_signer_selection_distinguishes_stored_bridge_and_generic_calls() {
             amount: 10,
             network_id: 0,
         };
-        assert_ok!(EthBridge::send_transaction(user_call.clone()));
+        assert_eq!(
+            EthBridge::send_transaction(user_call.clone()),
+            Err(Error::Forbidden)
+        );
         for call in [
             RuntimeCall::System(frame_system::Call::remark { remark: vec![1] }),
             RuntimeCall::EthBridge(user_call),
         ] {
-            assert_ok!(EthBridge::send_transaction(bridge_multisig::Call::<
-                Runtime,
-            >::as_multi_threshold_1 {
+            assert_eq!(
+                EthBridge::send_transaction(
+                    bridge_multisig::Call::<Runtime>::as_multi_threshold_1 {
+                        id: id.clone(),
+                        timepoint: Default::default(),
+                        call: Box::new(call),
+                    }
+                ),
+                Err(Error::Forbidden)
+            );
+        }
+        assert_eq!(
+            EthBridge::send_transaction(bridge_multisig::Call::<Runtime>::cancel_as_multi {
                 id: id.clone(),
                 timepoint: Default::default(),
-                call: Box::new(call),
-            }));
-        }
-        assert_ok!(EthBridge::send_transaction(bridge_multisig::Call::<
-            Runtime,
-        >::cancel_as_multi {
-            id: id.clone(),
-            timepoint: Default::default(),
-            call_hash: [9; 32],
-        }));
+                call_hash: [9; 32],
+            }),
+            Err(Error::Forbidden)
+        );
         let approve = |call_hash| bridge_multisig::Call::<Runtime>::approve_as_multi {
             id: id.clone(),
             maybe_timepoint: None,
             call_hash,
             max_weight: Weight::zero(),
         };
-        // An absent or undecodable stored call keeps generic signing behavior.
-        assert_ok!(EthBridge::send_transaction(approve([10; 32])));
+        // A hash-only wrapper never supplies an OCW signing intent.
+        assert_eq!(
+            EthBridge::send_transaction(approve([10; 32])),
+            Err(Error::Forbidden)
+        );
         bridge_multisig::Calls::<Runtime>::insert([11; 32], (vec![255u8], alice(), 0u128));
-        assert_ok!(EthBridge::send_transaction(approve([11; 32])));
+        assert_eq!(
+            EthBridge::send_transaction(approve([11; 32])),
+            Err(Error::Forbidden)
+        );
         let protocol: RuntimeCall = Call::<Runtime>::import_incoming_request {
             load_incoming_request: LoadIncomingRequest::Transaction(
                 LoadIncomingTransactionRequest::new(
@@ -495,8 +657,11 @@ fn protocol_signer_selection_distinguishes_stored_bridge_and_generic_calls() {
         let encoded = protocol.encode();
         let hash = blake2_256(&encoded);
         bridge_multisig::Calls::<Runtime>::insert(hash, (encoded, alice(), 0u128));
-        assert_ok!(EthBridge::send_transaction(approve(hash)));
-        let before = state.pool_state.read().transactions.len();
+        assert_eq!(
+            EthBridge::send_transaction(approve(hash)),
+            Err(Error::Forbidden)
+        );
+        assert!(state.pool_state.read().transactions.is_empty());
         assert_eq!(
             EthBridge::send_transaction(bridge_multisig::Call::<Runtime>::as_multi_threshold_1 {
                 id: alice(),
@@ -508,9 +673,9 @@ fn protocol_signer_selection_distinguishes_stored_bridge_and_generic_calls() {
         bridge_multisig::Accounts::<Runtime>::remove(&id);
         assert_eq!(
             EthBridge::send_transaction(approve(hash)),
-            Err(Error::UnknownNetwork)
+            Err(Error::Forbidden)
         );
-        assert_eq!(state.pool_state.read().transactions.len(), before);
+        assert!(state.pool_state.read().transactions.is_empty());
     });
 }
 
@@ -556,12 +721,14 @@ fn xor_compatibility_receipts_accept_only_xor_deposits() {
             IncomingTransactionRequestKind::TransferXOR,
             0,
         );
-        let log = deposit_log(hash);
+        let mut log = deposit_log(hash);
+        log.block_hash = Some(types::H256::repeat_byte(1));
         let receipt = TransactionReceipt {
             transaction_hash: types::H256(hash.0),
             to: Some(types::H160(EthBridge::bridge_contract_address(0).0)),
             status: Some(1.into()),
             block_number: Some(5.into()),
+            block_hash: log.block_hash,
             logs: vec![log.clone()],
             ..Default::default()
         };
@@ -637,6 +804,14 @@ fn legacy_peer_parser_checks_method_abi_and_receipt_compatibility_path() {
             }));
         let hash = request.hash();
         crate::Requests::<Runtime>::insert(0, hash, request);
+        crate::PendingPeerOperation::<Runtime>::insert(0, true, (hash, H160::repeat_byte(2), true));
+        crate::PendingPeer::<Runtime>::insert(0, common::mock::bob());
+        crate::RequestStatuses::<Runtime>::insert(0, hash, RequestStatus::ApprovalsReady);
+        crate::Requests::<Runtime>::insert(
+            0,
+            load.hash,
+            OffchainRequest::LoadIncoming(LoadIncomingRequest::PeerChange(load.clone(), hash)),
+        );
         let function = crate::contract::ADD_PEER_BY_PEER_FN.get().unwrap();
         let input = function
             .encode_input(&[
@@ -647,8 +822,13 @@ fn legacy_peer_parser_checks_method_abi_and_receipt_compatibility_path() {
                 Token::Array(vec![]),
             ])
             .unwrap();
+        let block_hash = Some(types::H256::repeat_byte(11));
+        let to = Some(types::H160(EthBridge::val_master_contract_address().0));
         push_global_json_rpc_response(Transaction {
-            to: Some(types::H160(EthBridge::val_master_contract_address().0)),
+            hash: types::H256(load.hash.0),
+            block_hash,
+            transaction_index: Some(0.into()),
+            to,
             input: input.into(),
             block_number: Some(15.into()),
             ..Default::default()
@@ -657,18 +837,44 @@ fn legacy_peer_parser_checks_method_abi_and_receipt_compatibility_path() {
             TransactionReceipt {
                 transaction_hash: types::H256(load.hash.0),
                 status: Some(1.into()),
+                block_number: Some(15.into()),
+                block_hash,
+                to,
                 ..Default::default()
             },
             load,
         )
         .unwrap();
-        let IncomingRequest::ChangePeersCompat(parsed) = parsed else {
+        let IncomingRequest::ChangePeersCompat(ref change) = parsed else {
             panic!("compatibility peer request expected")
         };
-        assert_eq!(parsed.at_height, 15);
-        assert_eq!(parsed.peer_account_id, common::mock::bob());
-        assert!(parsed.added);
+        assert_eq!(change.at_height, 15);
+        assert_eq!(change.peer_account_id, common::mock::bob());
+        assert!(change.added);
         assert_eq!(state.http_requests().len(), 1);
+
+        let bridge = EthBridge::bridge_account(0).unwrap();
+        let incoming_hash = OffchainRequest::incoming(parsed.clone()).hash();
+        assert_ok!(EthBridge::register_incoming_request(
+            RuntimeOrigin::signed(bridge.clone()),
+            parsed
+        ));
+        // Even a later operation with the same direction and address cannot
+        // consume the acknowledgement of the previous rotation.
+        crate::PendingPeerOperation::<Runtime>::insert(
+            0,
+            true,
+            (H256::repeat_byte(0xd4), H160::repeat_byte(2), true),
+        );
+        frame_support::assert_err!(
+            EthBridge::finalize_incoming_request(RuntimeOrigin::signed(bridge), incoming_hash, 0),
+            Error::WrongPendingPeer
+        );
+        assert_eq!(
+            crate::RequestStatuses::<Runtime>::get(0, incoming_hash),
+            Some(RequestStatus::Pending)
+        );
+        assert!(!crate::PendingEthPeersSync::<Runtime>::get().is_ready());
     });
 }
 
@@ -700,7 +906,8 @@ fn canonical_log_import_supersedes_public_pending_or_failed_wrong_kind_load() {
                 network, tx_hash
             ));
             let log = deposit_log(tx_hash);
-            push_global_json_rpc_response(vec![log]);
+            push_global_json_rpc_response(vec![log.clone()]);
+            push_global_json_rpc_response(receipt_for_log(&log));
             let mut cursor = 5;
             assert_ok!(EthBridge::handle_logs(5, 7, &mut cursor, network));
             assert_eq!(

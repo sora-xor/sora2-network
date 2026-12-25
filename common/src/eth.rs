@@ -36,6 +36,18 @@ use sp_runtime::traits::CheckedConversion;
 
 pub type EthAddress = H160;
 
+/// Tests the big-endian ECDSA scalar against the lower half of the secp256k1 order.
+pub fn has_low_s(s: &[u8]) -> bool {
+    const HALF_ORDER: [u8; 32] =
+        hex_literal::hex!("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0");
+    s.len() == 32 && s != [0; 32] && s <= HALF_ORDER.as_slice()
+}
+
+/// Checks the native raw parity and scalar representation before signature recovery.
+pub fn is_canonical_ecdsa_signature(signature: &[u8; 65]) -> bool {
+    signature[64] <= 1 && has_low_s(&signature[32..64])
+}
+
 pub fn public_key_to_eth_address(pub_key: &PublicKey) -> EthAddress {
     let hash = keccak_256(&pub_key.serialize()[1..]);
     EthAddress::from_slice(&hash[12..])

@@ -101,6 +101,33 @@ fn recovery_receipt_attribution_rejects_inconsistent_rpc_metadata() {
 }
 
 #[test]
+fn pre_recovery_finalization_reconstructs_the_deposit_from_the_current_receipt() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        let hash = H256::repeat_byte(9);
+        let receipt = receipt(hash);
+        let registered = EthBridge::parse_incoming_request(receipt.clone(), load(hash)).unwrap();
+        push_global_json_rpc_response(receipt.clone());
+        assert_eq!(registered.check_existence(), Ok(true));
+        let mut changed = transfer(registered.clone());
+        changed.amount += 1;
+        push_global_json_rpc_response(receipt.clone());
+        assert_eq!(
+            IncomingRequest::Transfer(changed).check_existence(),
+            Err(Error::JsonDeserializationError)
+        );
+        let mut changed_receipt = receipt;
+        changed_receipt.logs.clear();
+        push_global_json_rpc_response(changed_receipt);
+        assert_eq!(
+            registered.check_existence(),
+            Err(Error::JsonDeserializationError)
+        );
+        assert!(state.pool_state.read().transactions.is_empty());
+    });
+}
+
+#[test]
 fn recovery_pending_deposit_requires_exact_canonical_economic_fields_and_sender() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
@@ -406,7 +433,8 @@ fn recovery_scanner_indirect_and_duplicate_logs_do_not_block_later_deposits() {
         assert_ok!(EthBridge::handle_logs(5, 7, &mut cursor, 0));
         assert_eq!(cursor, 8);
         let pending = state.pending_txs();
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 3);
+        let mut sibling_indices = BTreeSet::new();
         let mut hashes = BTreeSet::new();
         for tx in pending.into_values() {
             let RuntimeCall::Multisig(bridge_multisig::Call::as_multi { call, .. }) = tx.call
@@ -420,10 +448,20 @@ fn recovery_scanner_indirect_and_duplicate_logs_do_not_block_later_deposits() {
             else {
                 panic!("expected incoming import")
             };
-            let incoming = transfer(incoming_request_result.unwrap());
+            let incoming = match incoming_request_result.unwrap() {
+                IncomingRequest::Transfer(single) => single,
+                IncomingRequest::DepositLog(row, pos) => {
+                    assert_eq!(row.tx_hash, first_hash);
+                    assert_eq!(pos.first, 0);
+                    assert!(sibling_indices.insert(pos.index));
+                    row
+                }
+                _ => panic!("unexpected incoming kind"),
+            };
             assert_eq!(incoming.from, H160(common::recovery::ATTACKER_EVM));
             hashes.insert(incoming.tx_hash);
         }
+        assert_eq!(sibling_indices, BTreeSet::from([0, 1]));
         assert_eq!(hashes, BTreeSet::from([first_hash, second_hash]));
     });
 }
@@ -488,7 +526,7 @@ fn recovery_scanner_canonical_unsupported_asset_does_not_pin_later_deposits() {
 }
 
 #[test]
-fn restored_scan_revisits_the_outage_deposit_if_acceptance_was_not_cached() {
+fn restored_scan_revisits_the_outage_deposit_after_signing_was_refused() {
     let (mut ext, state) = ExtBuilder::default().build();
     ext.execute_with(|| {
         enable_policy();
@@ -503,14 +541,14 @@ fn restored_scan_revisits_the_outage_deposit_if_acceptance_was_not_cached() {
             EthBridge::handle_ethereum(0, false)
         };
 
-        set_signed_transaction_creation_results(&[true, false]);
+        set_signed_transaction_creation_results(&[false]);
         assert_ok!(scan());
-        assert_eq!(state.pool_state.read().transactions.len(), 1);
+        assert!(state.pool_state.read().transactions.is_empty());
         assert!(state.pending_txs().is_empty());
         assert_eq!(state.storage_read::<u64>(height), Some(5));
 
-        // A restart loses the accepted but unfinalized pool transaction.
-        state.pool_state.write().transactions.clear();
+        // Once signing resumes, submit and cache the same extrinsic using one signature.
+        set_signed_transaction_creation_results(&[true, false]);
         assert_ok!(scan());
         assert_eq!(state.pool_state.read().transactions.len(), 1);
         assert_eq!(state.pending_txs().len(), 1);
@@ -522,5 +560,434 @@ fn restored_scan_revisits_the_outage_deposit_if_acceptance_was_not_cached() {
             .map(|request| request["params"][0]["fromBlock"].clone())
             .collect();
         assert_eq!(from_blocks, vec!["0x5", "0x5"]);
+    });
+}
+
+#[test]
+fn live_and_requested_deposits_pass_a_malformed_event_in_the_same_receipt() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        enable_policy();
+        let hash = H256::repeat_byte(9);
+        let mut mined = receipt(hash);
+        let mut malformed = mined.logs[0].clone();
+        malformed.data.0.pop();
+        mined.logs[0].log_index = Some(1.into());
+        mined.logs.insert(0, malformed);
+        let observed = mined.logs[1].clone();
+        let canonical = EthBridge::parse_incoming_request(mined.clone(), load(hash)).unwrap();
+        assert_eq!(transfer(canonical).tx_hash, hash);
+
+        let mut bad_index = observed;
+        bad_index.transaction_index = Some((u64::from(u32::MAX) + 1).into());
+        let mut page = mined.logs.clone();
+        page.push(bad_index);
+        push_global_json_rpc_response(page);
+        push_global_json_rpc_response(mined);
+        let mut cursor = 5;
+        assert_ok!(EthBridge::handle_logs(5, 7, &mut cursor, 0));
+        assert_eq!(cursor, 8);
+        assert_eq!(state.pending_txs().len(), 1);
+    });
+}
+
+#[test]
+fn later_authentic_deposit_in_a_receipt_does_not_hold_the_next_transaction() {
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        enable_policy();
+        let mut first = receipt(H256::repeat_byte(9));
+        let mut later = first.logs[0].clone();
+        later.log_index = Some(1.into());
+        first.logs.push(later.clone());
+        let mut next = receipt(H256::repeat_byte(10));
+        next.transaction_index = 1.into();
+        next.logs[0].transaction_index = Some(1.into());
+        next.logs[0].log_index = Some(2.into());
+        push_global_json_rpc_response(vec![later, next.logs[0].clone()]);
+        push_global_json_rpc_response(first);
+        push_global_json_rpc_response(next);
+        let mut cursor = 5;
+        assert_ok!(EthBridge::handle_logs(5, 7, &mut cursor, 0));
+        assert_eq!(cursor, 8);
+        assert_eq!(state.pending_txs().len(), 2);
+    });
+}
+
+#[test]
+fn invalid_deposit_payload_aborts_its_hint_but_incomplete_receipt_evidence_retries() {
+    let (mut ext, _) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        enable_policy();
+        let hash = H256::repeat_byte(9);
+        for unsupported_val in [false, true] {
+            let mut mined = receipt(hash);
+            if unsupported_val {
+                mined.logs[0].address = types::H160(EthBridge::val_master_contract_address().0);
+            } else {
+                mined.logs[0].data.0.pop();
+            }
+            let expected = if unsupported_val {
+                Error::UnsupportedAssetId
+            } else {
+                Error::EthAbiDecodingError
+            };
+            assert!(!expected.should_retry());
+            assert_eq!(
+                EthBridge::parse_incoming_request(mined.clone(), load(hash)),
+                Err(expected)
+            );
+            mined.logs[0].block_hash = None;
+            assert_eq!(
+                EthBridge::parse_incoming_request(mined, load(hash)),
+                Err(Error::JsonDeserializationError)
+            );
+        }
+    });
+}
+
+#[test]
+fn wallet_batch_credits_each_recipient_once_through_the_scanner_and_native_import() {
+    use common::AssetInfoProvider;
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        enable_policy();
+        let hash = H256::repeat_byte(66);
+        let mut mined = receipt(hash);
+        mined.from = types::H160::repeat_byte(42);
+        mined.to = Some(types::H160::repeat_byte(99));
+        let mut second = mined.logs[0].clone();
+        second.log_index = Some(1.into());
+        second.data = ethabi::encode(&[
+            ethabi::Token::FixedBytes(bob().encode()),
+            ethabi::Token::Uint(170.into()),
+            ethabi::Token::Address(types::H160(
+                crate::RegisteredSidechainToken::<Runtime>::get(0, common::XOR)
+                    .unwrap()
+                    .0,
+            )),
+            ethabi::Token::FixedBytes(vec![0; 32]),
+        ])
+        .into();
+        mined.logs.push(second.clone());
+        // Duplicate discovery of a log does not create a third import.
+        let mut discovery = mined.logs.clone();
+        discovery.push(second);
+        push_global_json_rpc_response(discovery);
+        push_global_json_rpc_response(mined);
+        let mut cursor = 5;
+        assert_ok!(EthBridge::handle_logs(5, 7, &mut cursor, 0));
+        assert_eq!(cursor, 8);
+        let bridge = crate::BridgeAccount::<Runtime>::get(0).unwrap();
+        let balance = |who: &AccountId| Assets::free_balance(&common::XOR, who).unwrap();
+        let before = [balance(&alice()), balance(&bob())];
+        let mut calls = captured_deposit_imports(&state);
+        assert_eq!(calls.len(), 2);
+        // The second event may reach quorum before the first.
+        calls.sort_by_key(|call| match call {
+            Call::import_incoming_request {
+                incoming_request_result: Ok(IncomingRequest::DepositLog(_, pos)),
+                ..
+            } => core::cmp::Reverse(pos.index),
+            _ => panic!("expected indexed deposit"),
+        });
+        for call in &calls {
+            assert_ok!(EthBridge::validate_peer_protocol_call(&bridge, call), true);
+            let Call::import_incoming_request {
+                load_incoming_request,
+                incoming_request_result,
+            } = call
+            else {
+                unreachable!()
+            };
+            assert_ok!(EthBridge::import_incoming_request(
+                RuntimeOrigin::signed(bridge.clone()),
+                load_incoming_request.clone(),
+                incoming_request_result.clone()
+            ));
+            assert!(EthBridge::validate_peer_protocol_call(&bridge, call).is_err());
+        }
+        assert_eq!(balance(&alice()), before[0] + 1);
+        assert_eq!(balance(&bob()), before[1] + 17);
+    });
+}
+
+fn captured_deposit_imports(state: &State) -> Vec<Call<Runtime>> {
+    let mut calls = Vec::new();
+    for stored in state.pending_txs().into_values() {
+        let RuntimeCall::Multisig(bridge_multisig::Call::as_multi { call, .. }) = stored.call
+        else {
+            panic!("expected bridge multisig")
+        };
+        let RuntimeCall::EthBridge(call @ Call::import_incoming_request { .. }) =
+            RuntimeCall::decode(&mut &call[..]).unwrap()
+        else {
+            panic!("expected receipt import")
+        };
+        calls.push(call);
+    }
+    calls
+}
+
+#[test]
+fn historical_wallet_deposit_hint_requires_a_unique_paid_first_log_and_a_confirmed_receipt() {
+    use common::AssetInfoProvider;
+    for (duplicate, wrong_block) in [(false, false), (true, false), (false, true)] {
+        let (mut ext, state) = ExtBuilder::default().build();
+        ext.execute_with(|| {
+            enable_policy();
+            let tx = H256::repeat_byte(77);
+            let mut mined = receipt(tx);
+            mined.from = types::H160::repeat_byte(42);
+            mined.to = Some(types::H160::repeat_byte(99));
+            let original = EthBridge::parse_incoming_request(mined.clone(), load(tx)).unwrap();
+            let bridge = crate::BridgeAccount::<Runtime>::get(0).unwrap();
+            assert_ok!(EthBridge::import_incoming_request(
+                RuntimeOrigin::signed(bridge.clone()), LoadIncomingRequest::Transaction(load(tx)),
+                Ok(original)
+            ));
+            let original_key = crate::LoadToIncomingRequestHash::<Runtime>::get(0, tx);
+            let mut sibling = mined.logs[0].clone();
+            if !duplicate {
+                sibling.data = ethabi::encode(&[
+                    ethabi::Token::FixedBytes(bob().encode()),
+                    ethabi::Token::Uint(170.into()),
+                    ethabi::Token::Address(types::H160(
+                        crate::RegisteredSidechainToken::<Runtime>::get(0, common::XOR).unwrap().0)),
+                    ethabi::Token::FixedBytes(vec![0; 32]),
+                ]).into();
+            }
+            sibling.log_index = Some(1.into());
+            mined.logs.push(sibling);
+            assert_ok!(EthBridge::request_from_sidechain(
+                RuntimeOrigin::signed(alice()), tx, IncomingTransactionRequestKind::TransferAt(1).into(), 0
+            ));
+            let key = crate::requests::deposit_log_key(tx, 1);
+            let hint = crate::Requests::<Runtime>::get(0, key).unwrap();
+            let balance = |id: &AccountId| Assets::free_balance(&common::XOR, id).unwrap();
+            let before = [balance(&alice()), balance(&bob())];
+            let header = if wrong_block { types::H256::repeat_byte(111) } else { mined.block_hash.unwrap() };
+            push_global_json_rpc_response(mined);
+            push_global_json_rpc_response(types::U64::from(5 + crate::CONFIRMATION_INTERVAL));
+            push_global_json_rpc_response(serde_json::json!({"hash": header, "number": "0x5"}));
+            let result = EthBridge::handle_offchain_request(hint);
+            if wrong_block {
+                assert_eq!(result.unwrap_err(), Error::JsonDeserializationError);
+            } else if duplicate {
+                assert_eq!(result.unwrap_err(), Error::CutoverReconciliationRequired);
+            } else {
+                assert_ok!(result);
+            }
+            let calls = captured_deposit_imports(&state);
+            if duplicate || wrong_block {
+                assert!(calls.is_empty());
+                assert_eq!(balance(&bob()), before[1]);
+            } else {
+                assert_eq!(calls.len(), 1);
+                let Call::import_incoming_request { load_incoming_request, incoming_request_result } = &calls[0] else { unreachable!() };
+                assert!(matches!(load_incoming_request, LoadIncomingRequest::LegacyDepositLog(_, _, witness) if *witness == original_key));
+                assert_ok!(EthBridge::import_incoming_request(RuntimeOrigin::signed(bridge.clone()),
+                    load_incoming_request.clone(), incoming_request_result.clone()));
+                assert!(EthBridge::validate_peer_protocol_call(&bridge, &calls[0]).is_err());
+                assert_eq!(balance(&bob()), before[1] + 17);
+            }
+            assert_eq!(balance(&alice()), before[0]);
+            assert_eq!(crate::LoadToIncomingRequestHash::<Runtime>::get(0, tx), original_key);
+        });
+    }
+}
+
+/// The first receipt entry is an unrelated event. The only eligible deposit is at ordinal one.
+fn receipt_with_leading_log(tx: H256) -> TransactionReceipt {
+    let mut mined = receipt(tx);
+    mined.from = types::H160::repeat_byte(42);
+    let mut first = mined.logs[0].clone();
+    first.log_index = Some(1.into());
+    mined.logs[0].topics.clear();
+    mined.logs.push(first);
+    mined
+}
+
+/// Decode what the receipt worker actually submitted to the local transaction pool.
+fn scan_deposit_at(
+    state: &State,
+    mined: &TransactionReceipt,
+    ordinal: usize,
+) -> Option<Call<Runtime>> {
+    let before = state.pool_state.read().transactions.len();
+    push_global_json_rpc_response(vec![mined.logs[ordinal].clone()]);
+    push_global_json_rpc_response(mined.clone());
+    let mut cursor = 5;
+    assert_ok!(EthBridge::handle_logs(5, 7, &mut cursor, 0));
+    assert_eq!(cursor, 8);
+    let pool = state.pool_state.read();
+    let bytes = match &pool.transactions[before..] {
+        [] => return None,
+        [bytes] => bytes,
+        _ => panic!("one discovered log submitted multiple transactions"),
+    };
+    let xt = TestExtrinsic::decode(&mut &bytes[..]).unwrap();
+    let RuntimeCall::Multisig(bridge_multisig::Call::as_multi { call, .. }) = xt.function else {
+        panic!("expected a bridge multisig proposal");
+    };
+    let RuntimeCall::EthBridge(call @ Call::import_incoming_request { .. }) =
+        RuntimeCall::decode(&mut &call[..]).unwrap()
+    else {
+        panic!("expected a deposit import");
+    };
+    Some(call)
+}
+
+#[test]
+fn singleton_receipt_rejects_indexed_hints_and_preserves_the_raw_payment() {
+    use common::AssetInfoProvider;
+    use frame_support::traits::UnfilteredDispatchable;
+
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        enable_policy();
+        let tx = H256::repeat_byte(83);
+        let mut mined = receipt_with_leading_log(tx);
+        let mut unrelated = mined.logs[0].clone();
+        unrelated.log_index = Some(2.into());
+        mined.logs.push(unrelated);
+        let bridge = EthBridge::bridge_account(0).unwrap();
+        let balance = || Assets::free_balance(&common::XOR, &alice()).unwrap();
+        let before = balance();
+        for (index, expected) in [(2, Error::UnknownEvent), (1, Error::InvalidFunctionInput)] {
+            let key = crate::requests::deposit_log_key(tx, index);
+            assert_ok!(EthBridge::request_from_sidechain(
+                RuntimeOrigin::signed(bob()),
+                tx,
+                IncomingTransactionRequestKind::TransferAt(index).into(),
+                0
+            ));
+            let hint = crate::Requests::<Runtime>::get(0, key).unwrap();
+            push_global_json_rpc_response(mined.clone());
+            push_global_json_rpc_response(types::U64::from(5 + CONFIRMATION_INTERVAL));
+            push_global_json_rpc_response(
+                serde_json::json!({"hash": mined.block_hash.unwrap(), "number": "0x5"}),
+            );
+            assert!(!expected.should_retry());
+            assert_eq!(EthBridge::handle_offchain_request(hint), Err(expected));
+            assert!(state.pool_state.read().transactions.is_empty());
+            assert!(state.pending_txs().is_empty());
+            assert!(!crate::LoadToIncomingRequestHash::<Runtime>::contains_key(
+                0, key
+            ));
+            assert!(!crate::LoadToIncomingRequestHash::<Runtime>::contains_key(
+                0, tx
+            ));
+            assert_eq!(balance(), before);
+        }
+        let raw = scan_deposit_at(&state, &mined, 1).unwrap();
+        assert!(matches!(&raw, Call::import_incoming_request {
+            load_incoming_request: LoadIncomingRequest::Transaction(load),
+            incoming_request_result: Ok(IncomingRequest::Transfer(_)),
+        } if load.hash == tx));
+        assert_ok!(EthBridge::validate_peer_protocol_call(&bridge, &raw), true);
+        assert_ok!(raw.dispatch_bypass_filter(RuntimeOrigin::signed(bridge)));
+        assert_eq!(balance(), before + 1);
+        let native = crate::LoadToIncomingRequestHash::<Runtime>::try_get(0, tx).unwrap();
+        assert_eq!(
+            crate::RequestStatuses::<Runtime>::get(0, native),
+            Some(crate::RequestStatus::Done)
+        );
+        assert!(!crate::DepositFirstLog::<Runtime>::contains_key(0, tx));
+        for index in [1, 2] {
+            assert!(!crate::LoadToIncomingRequestHash::<Runtime>::contains_key(
+                0,
+                crate::requests::deposit_log_key(tx, index)
+            ));
+        }
+    });
+}
+
+#[test]
+fn changed_first_receipt_ordinal_cannot_rebind_a_pending_sibling_import() {
+    use common::AssetInfoProvider;
+    use frame_support::{assert_noop, traits::UnfilteredDispatchable};
+
+    let (mut ext, state) = ExtBuilder::default().build();
+    ext.execute_with(|| {
+        enable_policy();
+        let tx = H256::repeat_byte(84);
+        let mut mined = receipt_with_leading_log(tx);
+        let mut sibling = mined.logs[1].clone();
+        sibling.log_index = Some(2.into());
+        mined.logs.push(sibling);
+        let mut changed = mined.clone();
+        changed.logs[0].topics = changed.logs[1].topics.clone();
+        let bridge = EthBridge::bridge_account(0).unwrap();
+        let origin = || RuntimeOrigin::signed(bridge.clone());
+        let balance = || Assets::free_balance(&common::XOR, &alice()).unwrap();
+        let before = balance();
+        let scoped = crate::requests::deposit_log_key(tx, 2);
+
+        // The payment at ordinal two stays in place when the earlier event changes.
+        let stale = scan_deposit_at(&state, &changed, 2).unwrap();
+        assert!(matches!(&stale, Call::import_incoming_request {
+            incoming_request_result: Ok(IncomingRequest::DepositLog(_, pos)), ..
+        } if (pos.first, pos.index) == (0, 2)));
+        assert_ok!(
+            EthBridge::validate_peer_protocol_call(&bridge, &stale),
+            true
+        );
+        let first = scan_deposit_at(&state, &mined, 1).unwrap();
+        assert_ok!(first.dispatch_bypass_filter(origin()));
+        let raw_native = crate::LoadToIncomingRequestHash::<Runtime>::try_get(0, tx).unwrap();
+        assert_eq!(crate::DepositFirstLog::<Runtime>::get(0, tx), Some(1));
+        assert_eq!(balance(), before + 1);
+
+        assert!(scan_deposit_at(&state, &changed, 2).is_none());
+        assert_noop!(
+            EthBridge::validate_peer_protocol_call(&bridge, &stale),
+            Error::IncomingRequestHashMismatch
+        );
+        assert_noop!(
+            stale.dispatch_bypass_filter(origin()),
+            Error::IncomingRequestHashMismatch
+        );
+        assert_eq!(balance(), before + 1);
+        assert!(!crate::LoadToIncomingRequestHash::<Runtime>::contains_key(
+            0, scoped
+        ));
+        assert!(!crate::RequestStatuses::<Runtime>::contains_key(0, scoped));
+
+        let canonical = scan_deposit_at(&state, &mined, 2).unwrap();
+        let Call::import_incoming_request {
+            incoming_request_result: Ok(incoming),
+            ..
+        } = &canonical
+        else {
+            panic!("expected the parsed sibling transfer");
+        };
+        push_global_json_rpc_response(changed);
+        let error = incoming.check_existence().unwrap_err();
+        assert_eq!(error, Error::JsonDeserializationError);
+        assert!(error.should_retry());
+        push_global_json_rpc_response(mined.clone());
+        assert_eq!(incoming.check_existence(), Ok(true));
+        assert_ok!(
+            EthBridge::validate_peer_protocol_call(&bridge, &canonical),
+            true
+        );
+        assert_ok!(canonical.dispatch_bypass_filter(origin()));
+        let sibling_native =
+            crate::LoadToIncomingRequestHash::<Runtime>::try_get(0, scoped).unwrap();
+        assert_ne!(raw_native, sibling_native);
+        assert_eq!(
+            crate::LoadToIncomingRequestHash::<Runtime>::get(0, tx),
+            raw_native
+        );
+        assert_eq!(crate::DepositFirstLog::<Runtime>::get(0, tx), Some(1));
+        for key in [raw_native, sibling_native] {
+            assert_eq!(
+                crate::RequestStatuses::<Runtime>::get(0, key),
+                Some(crate::RequestStatus::Done)
+            );
+        }
+        assert_eq!(balance(), before + 2);
+        assert!(scan_deposit_at(&state, &mined, 2).is_none());
     });
 }

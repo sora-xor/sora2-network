@@ -100,23 +100,84 @@ impl<T: Config> OutgoingTransfer<T> {
     }
 
     pub fn to_eth_abi(&self, tx_hash: H256) -> Result<OutgoingTransferEncoded, Error<T>> {
-        // TODO: Incorrect type (Address != AccountId).
-        let from = EthAddress::from_slice(&self.from.encode()[..20]);
+        let committed = crate::OutgoingSigningDigests::<T>::contains_key(self.network_id, tx_hash);
+        self.encode_transfer(tx_hash, committed)
+    }
+
+    pub(crate) fn to_legacy_val_abi(
+        &self,
+        hash: H256,
+    ) -> Result<OutgoingTransferEncoded, Error<T>> {
+        ensure!(
+            self.uses_legacy_master_contract_path()
+                && Pallet::<T>::registered_sidechain_token(self.network_id, &self.asset_id)
+                    == Some(crate::val_master::VAL_TOKEN),
+            Error::<T>::UnsupportedToken
+        );
+        self.encode_transfer(hash, false)
+    }
+
+    pub(crate) fn to_current_eth_abi(
+        &self,
+        tx_hash: H256,
+    ) -> Result<OutgoingTransferEncoded, Error<T>> {
+        self.encode_transfer(tx_hash, true)
+    }
+
+    fn encode_transfer(
+        &self,
+        tx_hash: H256,
+        committed: bool,
+    ) -> Result<OutgoingTransferEncoded, Error<T>> {
+        // Historical Ethereum ABI uses the first 20 bytes. The request hash
+        // also commits to the complete native sender.
+        let encoded_sender = self.from.encode();
+        let from = EthAddress::from_slice(
+            encoded_sender
+                .get(..20)
+                .ok_or(Error::<T>::InvalidFunctionInput)?,
+        );
         let to = self.to;
-        let currency_id;
-        let amount;
+        let token = Pallet::<T>::registered_sidechain_token(self.network_id, &self.asset_id);
         let denomination_factor =
             Pallet::<T>::bridge_denomination_factor(self.network_id, &self.asset_id);
-        if let Some(token_address) =
-            Pallet::<T>::registered_sidechain_token(self.network_id, &self.asset_id)
-        {
-            currency_id = CurrencyIdEncoded::TokenAddress(token_address);
-            let converted_amount = self.sidechain_amount().map(|x| x.0)?;
-            amount = U256::from(converted_amount);
-        } else {
-            let x = <T::AssetId as Into<H256>>::into(self.asset_id);
-            currency_id = CurrencyIdEncoded::AssetId(H256(x.0));
-            amount = U256::from(self.amount);
+        let mut currency_id = match token {
+            Some(address) => CurrencyIdEncoded::TokenAddress(address),
+            None => CurrencyIdEncoded::AssetId(self.asset_id.into()),
+        };
+        let amount = match token {
+            Some(_) => U256::from(self.sidechain_amount()?.0),
+            None => U256::from(self.amount),
+        };
+        if committed {
+            let kind = crate::RegisteredAsset::<T>::get(self.network_id, self.asset_id)
+                .ok_or(Error::<T>::UnsupportedToken)?;
+            match (kind, token) {
+                (AssetKind::Thischain, None) if !self.uses_legacy_master_contract_path() => {}
+                (AssetKind::Sidechain | AssetKind::SidechainOwned, Some(address)) => {
+                    ensure!(
+                        crate::RegisteredSidechainAsset::<T>::get(self.network_id, address)
+                            == Some(self.asset_id)
+                            && crate::SidechainAssetPrecision::<T>::contains_key(
+                                self.network_id,
+                                self.asset_id
+                            ),
+                        Error::<T>::UnsupportedToken
+                    );
+                    if self.uses_legacy_master_contract_path() {
+                        ensure!(
+                            kind == AssetKind::SidechainOwned
+                                && address == crate::val_master::VAL_TOKEN,
+                            Error::<T>::UnsupportedToken
+                        );
+                    } else if kind.is_owned() {
+                        // The V3 mint method takes the SORA ID used as the
+                        // _sidechainTokens mapping key in the bridge contract.
+                        currency_id = CurrencyIdEncoded::AssetId(self.asset_id.into());
+                    }
+                }
+                _ => return Err(Error::<T>::UnsupportedToken),
+            }
         }
         let amount = amount
             .checked_mul(denomination_factor.into())
@@ -124,7 +185,16 @@ impl<T: Config> OutgoingTransfer<T> {
         let tx_hash = H256(tx_hash.0);
         let network_id = encode_network_id::<T>(self.network_id)?;
         let is_old_contract = self.uses_legacy_master_contract_path();
-        let raw = if is_old_contract {
+        let raw = if is_old_contract && committed {
+            let domain = Pallet::<T>::active_val_master_domain()?;
+            domain.mint(
+                token.ok_or(Error::<T>::UnsupportedToken)?,
+                amount,
+                to,
+                tx_hash,
+                from,
+            )
+        } else if is_old_contract {
             encode_packed(&[
                 currency_id.to_token().into(),
                 Token::Uint(types::U256(amount.0)).into(),
@@ -214,19 +284,26 @@ impl<T: Config> OutgoingTransfer<T> {
             !crate::Pallet::<T>::is_legacy_ethereum_xor_mapping(self.network_id, &self.asset_id),
             Error::<T>::DeprecatedLegacyXor
         );
-        if let Some(kind) = crate::RegisteredAsset::<T>::get(self.network_id, &self.asset_id) {
-            if !kind.is_owned() {
-                let dust = self.sidechain_amount().map(|x| x.1)?;
-                ensure!(dust == 0, Error::<T>::NonZeroDust);
-            }
-        } else {
-            frame_support::fail!(Error::<T>::UnsupportedToken)
+        ensure!(
+            crate::RegisteredAsset::<T>::contains_key(self.network_id, &self.asset_id),
+            Error::<T>::UnsupportedToken
+        );
+        // The encoder converts every token-address transfer, including assets
+        // held in bridge custody. Never sign a rounded amount.
+        if crate::RegisteredSidechainToken::<T>::contains_key(self.network_id, &self.asset_id) {
+            let (_, dust) = self.sidechain_amount()?;
+            ensure!(dust == 0, Error::<T>::NonZeroDust);
         }
         Ok(())
     }
 
     /// Transfers the given `amount` of `asset_id` to the bridge account and reserve it.
     pub fn prepare(&self, tx_hash: H256) -> Result<(), DispatchError> {
+        ensure!(
+            !self.uses_legacy_master_contract_path()
+                || !crate::ReauthorizedValWithdrawals::<T>::contains_key(tx_hash),
+            Error::<T>::RequestIsNotReady
+        );
         crate::recovery::ensure_outgoing_active::<T>(self.network_id, tx_hash)?;
         let bridge_account = crate::Pallet::<T>::bridge_account(self.network_id)
             .ok_or(Error::<T>::UnknownNetwork)?;
@@ -263,6 +340,15 @@ impl<T: Config> OutgoingTransfer<T> {
     }
 
     pub fn cancel(&self) -> Result<(), DispatchError> {
+        if self.uses_legacy_master_contract_path() {
+            let hash =
+                super::OffchainRequest::outgoing(super::OutgoingRequest::Transfer(self.clone()))
+                    .hash();
+            ensure!(
+                !crate::ReauthorizedValWithdrawals::<T>::contains_key(hash),
+                Error::<T>::PublicApprovalsRequireSettlement
+            );
+        }
         crate::recovery::ensure_outgoing_active::<T>(
             self.network_id,
             super::OffchainRequest::outgoing(super::OutgoingRequest::Transfer(self.clone())).hash(),
@@ -296,6 +382,12 @@ impl<T: Config> OutgoingTransfer<T> {
 
     /// Validates the request again, then, if the asset is originated in Sidechain, it gets burned.
     pub fn finalize(&self, tx_hash: H256) -> Result<(), DispatchError> {
+        ensure!(
+            !self.uses_legacy_master_contract_path()
+                || !crate::ReauthorizedValWithdrawals::<T>::get(tx_hash)
+                    .is_some_and(|r| r.locally_finalized),
+            Error::<T>::RequestIsNotReady
+        );
         crate::recovery::ensure_outgoing_active::<T>(self.network_id, tx_hash)?;
         self.validate()?;
         let bridge_acc = crate::Pallet::<T>::bridge_account(self.network_id)
@@ -507,10 +599,11 @@ pub struct OutgoingAddAssetEncoded {
 impl OutgoingAddAssetEncoded {
     pub fn input_tokens(&self, signatures: Option<Vec<SignatureParams>>) -> Vec<Token> {
         let mut tokens = vec![
-            Token::String(self.symbol.clone()),
             Token::String(self.name.clone()),
+            Token::String(self.symbol.clone()),
             Token::Uint(self.decimal.into()),
             Token::FixedBytes(self.sidechain_asset_id.clone()),
+            Token::FixedBytes(self.hash.0.to_vec()),
         ];
         if let Some(sigs) = signatures {
             let sig_tokens = signature_params_to_tokens(sigs);
@@ -568,7 +661,13 @@ pub fn signature_params_to_tokens(sig_params: Vec<SignatureParams>) -> Vec<Token
     let mut rs = Vec::new();
     let mut ss = Vec::new();
     for sig_param in sig_params {
-        vs.push(Token::Uint(types::U256::from(sig_param.v)));
+        // The contract passes v directly to ecrecover. RPC approvals carry
+        // raw parity, while retained approvals may already carry Ethereum v.
+        let v = match sig_param.v {
+            0 | 1 => sig_param.v + 27,
+            v => v,
+        };
+        vs.push(Token::Uint(types::U256::from(v)));
         rs.push(Token::FixedBytes(sig_param.r.to_vec()));
         ss.push(Token::FixedBytes(sig_param.s.to_vec()));
     }
@@ -705,6 +804,7 @@ impl OutgoingAddTokenEncoded {
             Token::String(self.symbol.clone()),
             Token::String(self.name.clone()),
             Token::Uint(self.decimals.into()),
+            Token::FixedBytes(self.hash.0.to_vec()),
         ];
         if let Some(sigs) = signatures {
             let sig_tokens = signature_params_to_tokens(sigs);
@@ -857,13 +957,27 @@ impl<T: Config> OutgoingAddPeerCompat<T> {
     }
 
     pub fn to_eth_abi(&self, tx_hash: H256) -> Result<OutgoingAddPeerEncoded, Error<T>> {
-        let tx_hash = H256(tx_hash.0);
+        self.encode_compat(
+            tx_hash,
+            crate::OutgoingSigningDigests::<T>::contains_key(self.network_id, tx_hash),
+        )
+    }
+
+    pub(crate) fn encode_compat(
+        &self,
+        tx_hash: H256,
+        committed: bool,
+    ) -> Result<OutgoingAddPeerEncoded, Error<T>> {
         let peer_address = self.peer_address;
         let network_id = encode_network_id::<T>(self.network_id)?;
-        let raw = ethabi::encode(&[
-            Token::Address(types::H160(peer_address.0)),
-            Token::FixedBytes(tx_hash.0.to_vec()),
-        ]);
+        let raw = if committed {
+            Pallet::<T>::active_val_master_domain()?.peer(true, peer_address, tx_hash)
+        } else {
+            encode_packed(&[
+                Token::Address(types::H160(peer_address.0)).into(),
+                Token::FixedBytes(tx_hash.0.to_vec()).into(),
+            ])
+        };
         Ok(OutgoingAddPeerEncoded {
             peer_address,
             tx_hash,
@@ -1028,6 +1142,7 @@ impl<T: Config> OutgoingRemovePeer<T> {
         crate::Peers::<T>::insert(self.network_id, peers);
         crate::PeerAccountId::<T>::take(self.network_id, self.peer_address);
         crate::PeerAddress::<T>::take(self.network_id, &self.peer_account_id);
+        crate::peer_repair::release_removed_peer::<T>(self.network_id, &self.peer_account_id);
         Ok(())
     }
 
@@ -1093,13 +1208,27 @@ impl<T: Config> OutgoingRemovePeerCompat<T> {
     }
 
     pub fn to_eth_abi(&self, tx_hash: H256) -> Result<OutgoingRemovePeerEncoded, Error<T>> {
-        let tx_hash = H256(tx_hash.0);
+        self.encode_compat(
+            tx_hash,
+            crate::OutgoingSigningDigests::<T>::contains_key(self.network_id, tx_hash),
+        )
+    }
+
+    pub(crate) fn encode_compat(
+        &self,
+        tx_hash: H256,
+        committed: bool,
+    ) -> Result<OutgoingRemovePeerEncoded, Error<T>> {
         let peer_address = self.peer_address;
         let network_id = encode_network_id::<T>(self.network_id)?;
-        let raw = encode_packed(&[
-            Token::Address(types::H160(peer_address.0)).into(),
-            Token::FixedBytes(tx_hash.0.to_vec()).into(),
-        ]);
+        let raw = if committed {
+            Pallet::<T>::active_val_master_domain()?.peer(false, peer_address, tx_hash)
+        } else {
+            encode_packed(&[
+                Token::Address(types::H160(peer_address.0)).into(),
+                Token::FixedBytes(tx_hash.0.to_vec()).into(),
+            ])
+        };
         Ok(OutgoingRemovePeerEncoded {
             peer_address,
             tx_hash,
@@ -1270,12 +1399,20 @@ pub struct OutgoingPrepareForMigrationEncoded {
     pub raw: Vec<u8>,
 }
 
+// Encoded requests have a stable SCALE layout across runtime versions.
+// V3 migration preimages use ABI words. The packed prepare preimages have
+// 84 or 100 bytes, and the packed migrate preimages have 104 + 32n bytes.
+pub(super) fn migration_has_contract_argument(raw: &[u8]) -> bool {
+    raw.len() % 32 != 0
+}
+
 impl OutgoingPrepareForMigrationEncoded {
     pub fn input_tokens(&self, signatures: Option<Vec<SignatureParams>>) -> Vec<Token> {
-        let mut tokens = vec![
-            Token::Address(types::EthAddress::from(self.this_contract_address.0)),
-            Token::FixedBytes(self.tx_hash.0.to_vec()),
-        ];
+        let mut tokens = Vec::new();
+        if migration_has_contract_argument(&self.raw) {
+            tokens.push(Token::Address(self.this_contract_address.0.into()));
+        }
+        tokens.push(Token::FixedBytes(self.tx_hash.0.to_vec()));
         if let Some(sigs) = signatures {
             let sig_tokens = signature_params_to_tokens(sigs);
             tokens.extend(sig_tokens);
@@ -1399,16 +1536,43 @@ impl<T: Config> OutgoingMigrate<T> {
         Ok(())
     }
 
-    pub fn prepare(&self, _validated_state: ()) -> Result<(), DispatchError> {
+    pub(crate) fn ensure_reserved(&self, hash: H256) -> Result<(), Error<T>> {
+        ensure!(
+            crate::PendingMigrationTarget::<T>::get(self.network_id)
+                == Some((hash, self.new_contract_address)),
+            Error::<T>::ContractIsNotInMigrationStage
+        );
         Ok(())
     }
 
-    pub fn cancel(&self) -> Result<(), DispatchError> {
+    pub fn prepare(&self, hash: H256) -> Result<(), DispatchError> {
+        // An old approved migration may have a version without a recoverable
+        // destination. Preserve it for reconciliation before accepting new work.
+        ensure!(
+            !crate::PendingMigrationTarget::<T>::contains_key(self.network_id)
+                && !crate::PendingBridgeSignatureVersions::<T>::contains_key(self.network_id),
+            Error::<T>::ContractIsAlreadyInMigrationStage
+        );
+        crate::PendingMigrationTarget::<T>::insert(
+            self.network_id,
+            (hash, self.new_contract_address),
+        );
         Ok(())
     }
 
-    pub fn finalize(&self) -> Result<(), DispatchError> {
+    pub fn cancel(&self, hash: H256) -> Result<(), DispatchError> {
+        self.ensure_reserved(hash)?;
+        ensure!(
+            !crate::PendingBridgeSignatureVersions::<T>::contains_key(self.network_id),
+            Error::<T>::PublicApprovalsRequireSettlement
+        );
+        crate::PendingMigrationTarget::<T>::remove(self.network_id);
+        Ok(())
+    }
+
+    pub fn finalize(&self, hash: H256) -> Result<(), DispatchError> {
         self.validate()?;
+        self.ensure_reserved(hash)?;
         crate::PendingBridgeSignatureVersions::<T>::insert(
             self.network_id,
             self.new_signature_version,
@@ -1432,7 +1596,20 @@ pub struct OutgoingMigrateEncoded {
 
 impl OutgoingMigrateEncoded {
     pub fn input_tokens(&self, signatures: Option<Vec<SignatureParams>>) -> Vec<Token> {
-        let mut tokens = vec![Token::FixedBytes(self.tx_hash.0.to_vec())];
+        let mut tokens = Vec::new();
+        if migration_has_contract_argument(&self.raw) {
+            tokens.push(Token::Address(self.this_contract_address.0.into()));
+        }
+        tokens.extend([
+            Token::FixedBytes(self.tx_hash.0.to_vec()),
+            Token::Address(self.new_contract_address.0.into()),
+            Token::Array(
+                self.erc20_native_tokens
+                    .iter()
+                    .map(|token| Token::Address(token.0.into()))
+                    .collect(),
+            ),
+        ]);
         if let Some(sigs) = signatures {
             let sig_tokens = signature_params_to_tokens(sigs);
             tokens.extend(sig_tokens);
@@ -1454,6 +1631,14 @@ pub struct EthPeersSync {
 }
 
 impl EthPeersSync {
+    pub(crate) fn acknowledged(&self, compat: bool) -> bool {
+        if compat {
+            self.is_val_ready
+        } else {
+            self.is_bridge_ready
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.is_bridge_ready && self.is_val_ready
     }

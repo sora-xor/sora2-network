@@ -267,21 +267,16 @@ impl<T: Config> Pallet<T> {
         if precision_from == precision_to {
             return Ok((amount, 0));
         }
+        let factor = 10_u128
+            .checked_pow(u32::from(precision_from.abs_diff(precision_to)))
+            .ok_or(Error::<T>::UnsupportedAssetPrecision)?;
         let pair = if precision_from < precision_to {
-            let exp = (precision_to - precision_from) as u32;
-            let coeff = 10_u128.pow(exp);
-            let coerced_amount = amount.saturating_mul(coeff);
-            ensure!(
-                coerced_amount / coeff == amount,
-                Error::<T>::UnsupportedAssetPrecision
-            );
-            (coerced_amount, 0)
+            let converted = amount
+                .checked_mul(factor)
+                .ok_or(Error::<T>::UnsupportedAssetPrecision)?;
+            (converted, 0)
         } else {
-            let exp = (precision_from - precision_to) as u32;
-            let coeff = 10_u128.pow(exp);
-            let coerced_amount = amount / coeff;
-            let diff = amount - coerced_amount * coeff;
-            (coerced_amount, diff)
+            (amount / factor, amount % factor)
         };
         Ok(pair)
     }

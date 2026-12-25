@@ -38,10 +38,24 @@ pub(crate) struct WorkerGuard {
     pub guardian_monitor: Arc<super::observed::Monitor>,
 }
 
-pub(crate) trait BridgeGuard: Send + Sync {
-    fn while_open<R>(&self, action: impl FnOnce() -> R) -> Option<R>;
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum BridgeOperation {
+    Worker,
+    OutgoingApproval,
+}
 
-    fn for_submission_at(&self, _at: H256) -> Self
+impl BridgeOperation {
+    fn permits_code(self, genesis: H256, best: Option<H256>, execution: Option<H256>) -> bool {
+        crate::bridge_local_quarantine::reviewed_worker_code(genesis, best, execution)
+            && (self == Self::Worker
+                || crate::bridge_local_quarantine::reviewed_outgoing_code(genesis, execution))
+    }
+}
+
+pub(crate) trait BridgeGuard: Send + Sync {
+    fn while_open<R>(&self, operation: BridgeOperation, action: impl FnOnce() -> R) -> Option<R>;
+
+    fn for_submission_at(&self, _at: H256, _operation: BridgeOperation) -> Self
     where
         Self: Sized + Clone,
     {
@@ -61,15 +75,15 @@ fn priority_domain_allows(
 }
 
 impl BridgeGuard for WorkerGuard {
-    fn for_submission_at(&self, at: H256) -> Self {
+    fn for_submission_at(&self, at: H256, operation: BridgeOperation) -> Self {
         let mut guard = self.clone();
-        if guard.priority_plan_armed {
+        if guard.priority_plan_armed || operation == BridgeOperation::OutgoingApproval {
             guard.execution_block = Some(at);
         }
         guard
     }
 
-    fn while_open<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
+    fn while_open<R>(&self, operation: BridgeOperation, action: impl FnOnce() -> R) -> Option<R> {
         // The OCW already occupies a Wasm instance. Yield to an active or queued
         // importer instead of waiting for the lock while holding that instance.
         let _import = self.backend.get_import_lock().try_read()?;
@@ -84,10 +98,13 @@ impl BridgeGuard for WorkerGuard {
             let best_code = self.client.storage_hash(best, &code_key).ok()?;
             let worker_code = match self.execution_block {
                 Some(block) if block != best => self.client.storage_hash(block, &code_key).ok()?,
+                None if operation == BridgeOperation::OutgoingApproval => return None,
                 _ => best_code,
             };
-            if !crate::bridge_local_quarantine::reviewed_worker_code(genesis, best_code, worker_code) {
-                log::error!("SORA Nexus local request quarantine: HASHI worker requires the same reviewed runtime as the live chain");
+            if !operation.permits_code(genesis, best_code, worker_code) {
+                log::error!(
+                    "SORA v2 Hashi {operation:?} is disabled for best code {best_code:?} and execution code {worker_code:?}"
+                );
                 return None;
             }
             // Pending/failed imports can outlive the invocation that discovered them.
@@ -95,11 +112,23 @@ impl BridgeGuard for WorkerGuard {
             // plan is installed, including chronological retries of cached bytes.
             if !priority_domain_allows(self.priority_plan_armed, genesis, worker_code, || {
                 let key = StorageKey(crate::bridge_scan_cursor::contract_storage_key(0));
-                let matches = |at| self.client.storage(at, &key).ok().flatten().is_some_and(|value| {
-                    value.0.as_slice() == crate::bridge_priority_manifest::MAINNET_DEPOSIT_CONTRACT
-                });
-                matches(best) && self.execution_block.is_none_or(|at| at == best || matches(at))
-            }) { return None; }
+                let matches = |at| {
+                    self.client
+                        .storage(at, &key)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|value| {
+                            value.0.as_slice()
+                                == crate::bridge_priority_manifest::MAINNET_DEPOSIT_CONTRACT
+                        })
+                };
+                matches(best)
+                    && self
+                        .execution_block
+                        .is_none_or(|at| at == best || matches(at))
+            }) {
+                return None;
+            }
             let latest = halt_at(&self.client, best).ok()?;
             let storage = self.backend.offchain_storage()?;
             let confirmed = storage
@@ -289,6 +318,7 @@ fn guard_capability(key: &[u8]) -> bool {
 
 fn worker_write_protected(key: &[u8]) -> bool {
     guard_capability(key)
+        || key == eth_bridge::STORAGE_PRIORITY_LEASE_ACTIVE_KEY
         || is_priority_storage_key(key)
         || key == bridge_types::recovery::RECOVERY_ACK_STORAGE_KEY
         || key == super::observed::STORAGE_KEY
@@ -297,7 +327,7 @@ fn worker_write_protected(key: &[u8]) -> bool {
 
 fn guarded_scan<R>(guard: Option<&WorkerGuard>, action: impl FnOnce() -> R) -> Option<R> {
     match guard {
-        Some(guard) => guard.while_open(action),
+        Some(guard) => guard.while_open(BridgeOperation::Worker, action),
         None if cfg!(test) => Some(action()),
         None => None,
     }
@@ -414,6 +444,13 @@ impl<S: OffchainStorage> WorkerStorage<S> {
 
 impl<S: OffchainStorage> OffchainStorage for WorkerStorage<S> {
     fn get(&self, prefix: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        if prefix == STORAGE_PREFIX && key == eth_bridge::STORAGE_PRIORITY_LEASE_ACTIVE_KEY {
+            let slot = self.passes.slot.lock().expect("HASHI worker pass lock");
+            return slot
+                .as_ref()
+                .is_some_and(|pass| pass.owned_by(&self.invocation) && pass.priority.is_some())
+                .then(|| vec![1]);
+        }
         if prefix == STORAGE_PREFIX && guard_capability(key) {
             return self
                 .guard
@@ -540,7 +577,9 @@ impl<G: BridgeGuard> Keystore for WorkerKeystore<G> {
     ) -> Result<Option<ecdsa::Signature>, Error> {
         let sign = || self.inner.ecdsa_sign(id, public, msg);
         if id == eth_bridge::KEY_TYPE {
-            self.guard.while_open(sign).unwrap_or(Ok(None))
+            self.guard
+                .while_open(BridgeOperation::Worker, sign)
+                .unwrap_or(Ok(None))
         } else {
             sign()
         }
@@ -554,7 +593,9 @@ impl<G: BridgeGuard> Keystore for WorkerKeystore<G> {
     ) -> Result<Option<ecdsa::Signature>, Error> {
         let sign = || self.inner.ecdsa_sign_prehashed(id, public, msg);
         if id == eth_bridge::KEY_TYPE {
-            self.guard.while_open(sign).unwrap_or(Ok(None))
+            self.guard
+                .while_open(BridgeOperation::OutgoingApproval, sign)
+                .unwrap_or(Ok(None))
         } else {
             sign()
         }
@@ -569,14 +610,17 @@ pub(crate) struct WorkerPool<P, G> {
     pub guard: G,
 }
 
-fn is_bridge_submission(xt: &OpaqueExtrinsic) -> bool {
+fn bridge_submission(xt: &OpaqueExtrinsic) -> Option<BridgeOperation> {
     xt.using_encoded(|bytes| {
-        UncheckedExtrinsic::decode_all(&mut &bytes[..]).map_or(true, |xt| {
-            matches!(
-                xt.function,
-                RuntimeCall::EthBridge(_) | RuntimeCall::BridgeMultisig(_)
-            )
-        })
+        match UncheckedExtrinsic::decode_all(&mut &bytes[..]).map(|xt| xt.function) {
+            Ok(RuntimeCall::EthBridge(eth_bridge::Call::approve_request { .. })) | Err(_) => {
+                Some(BridgeOperation::OutgoingApproval)
+            }
+            Ok(RuntimeCall::EthBridge(_) | RuntimeCall::BridgeMultisig(_)) => {
+                Some(BridgeOperation::Worker)
+            }
+            Ok(_) => None,
+        }
     })
 }
 
@@ -587,12 +631,13 @@ fn is_bridge_submission(xt: &OpaqueExtrinsic) -> bool {
 // abandoning an in-flight submission does not revoke an existing approval.
 fn submit_while_open<R, E: From<PoolError>>(
     guard: &impl BridgeGuard,
+    operation: BridgeOperation,
     submission: impl Future<Output = Result<R, E>>,
 ) -> Result<R, E> {
     let mut submission = std::pin::pin!(submission);
     futures::executor::block_on(poll_fn(|cx| {
         guard
-            .while_open(|| submission.as_mut().poll(cx))
+            .while_open(operation, || submission.as_mut().poll(cx))
             .unwrap_or_else(|| Poll::Ready(Err(PoolError::TemporarilyBanned.into())))
     }))
 }
@@ -612,11 +657,12 @@ where
     type Error = <P as LocalTransactionPool>::Error;
 
     fn submit_local(&self, at: H256, xt: OpaqueExtrinsic) -> Result<Self::Hash, Self::Error> {
-        if !is_bridge_submission(&xt) {
+        let Some(operation) = bridge_submission(&xt) else {
             return self.inner.submit_local(at, xt);
-        }
+        };
         submit_while_open(
-            &self.guard.for_submission_at(at),
+            &self.guard.for_submission_at(at, operation),
+            operation,
             self.inner.submit_one(at, TransactionSource::Local, xt),
         )
     }
@@ -635,7 +681,11 @@ mod tests {
     struct TestGuard(Arc<RwLock<Option<GuardianHalt>>>);
 
     impl BridgeGuard for TestGuard {
-        fn while_open<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
+        fn while_open<R>(
+            &self,
+            _operation: BridgeOperation,
+            action: impl FnOnce() -> R,
+        ) -> Option<R> {
             let latest = self.0.read().unwrap();
             workers_may_run(&Ok(*latest), None).then(action)
         }
@@ -650,6 +700,7 @@ mod tests {
         let spec143 =
             H256::from_str("c4633932066e1d36ce307c476f76ce8a9833f2c8bc9ea97837febf52ed90da68")
                 .unwrap();
+        let spec144 = H256::from_str(crate::bridge_local_quarantine::SPEC_144_CODE).unwrap();
         let pinned = crate::bridge_priority_manifest::MAINNET_DEPOSIT_CONTRACT;
 
         #[derive(Clone)]
@@ -658,7 +709,11 @@ mod tests {
             state: Arc<RwLock<(H256, [u8; 20])>>,
         }
         impl BridgeGuard for DomainGuard {
-            fn while_open<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
+            fn while_open<R>(
+                &self,
+                _operation: BridgeOperation,
+                action: impl FnOnce() -> R,
+            ) -> Option<R> {
                 let (code, contract) = *self.state.read().unwrap();
                 priority_domain_allows(
                     self.armed,
@@ -669,8 +724,13 @@ mod tests {
                 .then(action)
             }
         }
-        for changed in [(spec142, [77; 20]), (spec143, pinned)] {
-            let stable = Arc::new(RwLock::new((spec142, pinned)));
+        for (initial, changed) in [
+            (spec142, (spec142, [77; 20])),
+            (spec142, (spec143, pinned)),
+            (spec144, (spec144, [77; 20])),
+            (spec144, (spec143, pinned)),
+        ] {
+            let stable = Arc::new(RwLock::new((initial, pinned)));
             let guard = DomainGuard {
                 armed: true,
                 state: stable.clone(),
@@ -691,6 +751,7 @@ mod tests {
             let mut polls = 0;
             let result: Result<(), PoolError> = submit_while_open(
                 &guard,
+                BridgeOperation::Worker,
                 poll_fn(|cx| {
                     polls += 1;
                     *stable.write().unwrap() = changed;
@@ -708,7 +769,8 @@ mod tests {
                 .ecdsa_sign_prehashed(eth_bridge::KEY_TYPE, &peer, &[1; 32])
                 .unwrap()
                 .is_none());
-            let delayed: Result<(), PoolError> = submit_while_open(&guard, async { Ok(()) });
+            let delayed: Result<(), PoolError> =
+                submit_while_open(&guard, BridgeOperation::Worker, async { Ok(()) });
             assert!(matches!(delayed, Err(PoolError::TemporarilyBanned)));
             assert!(store
                 .ecdsa_sign(unrelated, &other, b"unrelated")
@@ -728,13 +790,195 @@ mod tests {
                 .ecdsa_sign(eth_bridge::KEY_TYPE, &peer, b"ordinary")
                 .unwrap()
                 .is_some());
-            assert!(submit_while_open(&ordinary, async { Ok::<_, PoolError>(()) }).is_ok());
+            assert!(
+                submit_while_open(&ordinary, BridgeOperation::Worker, async {
+                    Ok::<_, PoolError>(())
+                })
+                .is_ok()
+            );
         }
     }
 
     fn opaque(call: RuntimeCall) -> OpaqueExtrinsic {
         OpaqueExtrinsic::try_from_encoded_extrinsic(&UncheckedExtrinsic::new_bare(call).encode())
             .unwrap()
+    }
+
+    // Spec 142 retries a cached deposit import by resending its multisig bytes.
+    // `bridge_submission` must classify the four forms the OCW sends for a deposit
+    // import (`as_multi`, `as_multi_threshold_1`, `approve_as_multi` and the bare
+    // import) as worker operations, and `submit_while_open` must answer for the pool
+    // without polling the submission while the gate is closed (halt, recovery,
+    // unreviewed code or a changed priority domain). Undecodable bytes take the
+    // strictest gate. `WorkerPool::submit_local` composes these two helpers; that
+    // wiring and real signed spec 142 retry bytes are not exercised here.
+    #[test]
+    fn deposit_import_wrappers_are_classified_as_worker_and_held_by_a_closed_gate() {
+        use eth_bridge::requests::{
+            IncomingTransactionRequestKind, LoadIncomingRequest, LoadIncomingTransactionRequest,
+        };
+        use framenode_runtime::{AccountId, BridgeMultisig, Runtime};
+        type Multisig = frame_support::dispatch::CallableCallFor<BridgeMultisig, Runtime>;
+
+        let bridge = AccountId::new([7; 32]);
+        // The TON deposit of 2026-11-21: Ethereum block 26,465,038, transaction index 60.
+        let timepoint = BridgeMultisig::sidechain_timepoint(26_465_038, 60);
+        let import = RuntimeCall::EthBridge(eth_bridge::Call::import_incoming_request {
+            load_incoming_request: LoadIncomingRequest::Transaction(
+                LoadIncomingTransactionRequest::new(
+                    bridge.clone(),
+                    H256::repeat_byte(0x4c),
+                    timepoint,
+                    IncomingTransactionRequestKind::Transfer,
+                    0,
+                ),
+            ),
+            incoming_request_result: Err(sp_runtime::DispatchError::BadOrigin),
+        });
+        // Routing reads only the call variant. A dispatch-weight lookup would need
+        // runtime storage, which this host-side test does not provide.
+        let max_weight = frame_support::weights::Weight::zero();
+        let proposal = RuntimeCall::BridgeMultisig(Multisig::as_multi {
+            id: bridge.clone(),
+            maybe_timepoint: Some(timepoint),
+            call: import.encode(),
+            store_call: true,
+            max_weight,
+        });
+        // A bridge with a single signatory gets the threshold-1 wrapper instead.
+        let single = RuntimeCall::BridgeMultisig(Multisig::as_multi_threshold_1 {
+            id: bridge.clone(),
+            call: Box::new(import.clone()),
+            timepoint,
+        });
+        let approval = RuntimeCall::BridgeMultisig(Multisig::approve_as_multi {
+            id: bridge,
+            maybe_timepoint: Some(timepoint),
+            call_hash: sp_io::hashing::blake2_256(&import.encode()),
+            max_weight,
+        });
+        for call in [proposal, single, approval, import] {
+            let xt = opaque(call);
+            let operation = bridge_submission(&xt);
+            assert_eq!(operation, Some(BridgeOperation::Worker));
+            let guard = TestGuard::default();
+            let polled = AtomicUsize::new(0);
+            let submit = || {
+                submit_while_open(&guard, operation.unwrap(), async {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, PoolError>(())
+                })
+            };
+            assert!(submit().is_ok());
+            assert_eq!(polled.load(Ordering::SeqCst), 1);
+            *guard.0.write().unwrap() = Some(GuardianHalt {
+                number: 1,
+                block: 2,
+            });
+            // A closed gate answers for the pool without handing it the import.
+            assert!(matches!(submit(), Err(PoolError::TemporarilyBanned)));
+            assert_eq!(polled.load(Ordering::SeqCst), 1);
+        }
+        let unknown = OpaqueExtrinsic::try_from_encoded_extrinsic(&Vec::from([0xffu8; 4]).encode())
+            .expect("a length-prefixed opaque body");
+        assert_eq!(
+            bridge_submission(&unknown),
+            Some(BridgeOperation::OutgoingApproval)
+        );
+    }
+
+    #[test]
+    fn outgoing_authority_requires_the_selected_code_at_best_and_execution() {
+        use std::str::FromStr;
+        let genesis = H256(common::recovery::GENESIS_HASH);
+        let candidate =
+            Some(H256::from_str(crate::bridge_local_quarantine::SPEC_144_CODE).unwrap());
+        assert!(BridgeOperation::OutgoingApproval.permits_code(genesis, candidate, candidate));
+        assert!(!BridgeOperation::OutgoingApproval.permits_code(
+            H256::zero(),
+            candidate,
+            candidate
+        ));
+        for other in [None, Some(H256::repeat_byte(1))] {
+            assert!(!BridgeOperation::OutgoingApproval.permits_code(genesis, candidate, other));
+            assert!(!BridgeOperation::OutgoingApproval.permits_code(genesis, other, candidate));
+        }
+        for predecessor in [
+            "d601b781566850086b9341552bcde75b43902665a01fc94897da2adf3cac9a26",
+            "c4633932066e1d36ce307c476f76ce8a9833f2c8bc9ea97837febf52ed90da68",
+        ] {
+            let code = Some(H256::from_str(predecessor).unwrap());
+            assert!(BridgeOperation::Worker.permits_code(genesis, code, code));
+            assert!(!BridgeOperation::OutgoingApproval.permits_code(genesis, code, code));
+            assert!(!BridgeOperation::OutgoingApproval.permits_code(genesis, code, candidate));
+            assert!(!BridgeOperation::OutgoingApproval.permits_code(genesis, candidate, code));
+        }
+    }
+
+    #[test]
+    fn outgoing_cutover_gates_prehashes_and_direct_retries_and_preserves_other_keys() {
+        use std::sync::atomic::AtomicBool;
+
+        struct Cutover(AtomicBool);
+        impl BridgeGuard for Cutover {
+            fn while_open<R>(
+                &self,
+                operation: BridgeOperation,
+                action: impl FnOnce() -> R,
+            ) -> Option<R> {
+                (operation == BridgeOperation::Worker || self.0.load(Ordering::SeqCst)).then(action)
+            }
+        }
+        let store = WorkerKeystore {
+            inner: Arc::new(MemoryKeystore::new()),
+            guard: Cutover(AtomicBool::new(false)),
+        };
+        let peer = store
+            .ecdsa_generate_new(eth_bridge::KEY_TYPE, Some("//Alice"))
+            .unwrap();
+        let other_id = KeyTypeId(*b"test");
+        let other = store.ecdsa_generate_new(other_id, Some("//Bob")).unwrap();
+        let approval = opaque(RuntimeCall::EthBridge(eth_bridge::Call::approve_request {
+            ocw_public: peer,
+            hash: H256::zero(),
+            signature_params: eth_bridge::offchain::SignatureParams {
+                r: [0; 32],
+                s: [0; 32],
+                v: 0,
+            },
+            network_id: 0,
+        }));
+        let operation = bridge_submission(&approval).unwrap();
+        assert_eq!(operation, BridgeOperation::OutgoingApproval);
+        for enabled in [false, true, false] {
+            store.guard.0.store(enabled, Ordering::SeqCst);
+            assert_eq!(
+                store
+                    .ecdsa_sign_prehashed(eth_bridge::KEY_TYPE, &peer, &[1; 32])
+                    .unwrap()
+                    .is_some(),
+                enabled
+            );
+            assert_eq!(
+                submit_while_open(&store.guard, operation, async { Ok::<_, PoolError>(()) })
+                    .is_ok(),
+                enabled
+            );
+            assert!(store
+                .ecdsa_sign(eth_bridge::KEY_TYPE, &peer, b"worker transaction")
+                .unwrap()
+                .is_some());
+            assert!(store
+                .ecdsa_sign_prehashed(other_id, &other, &[2; 32])
+                .unwrap()
+                .is_some());
+            assert!(
+                submit_while_open(&store.guard, BridgeOperation::Worker, async {
+                    Ok::<_, PoolError>(())
+                })
+                .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -747,8 +991,8 @@ mod tests {
         let submitted = AtomicUsize::new(0);
         let pool_guard = guard.clone();
         let submit = |xt: OpaqueExtrinsic| {
-            assert!(is_bridge_submission(&xt));
-            submit_while_open(&pool_guard, async {
+            let operation = bridge_submission(&xt).unwrap();
+            submit_while_open(&pool_guard, operation, async {
                 submitted.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, PoolError>(())
             })
@@ -794,7 +1038,7 @@ mod tests {
                 let other_call = opaque(RuntimeCall::System(frame_system::Call::remark {
                     remark: vec![],
                 }));
-                assert!(!is_bridge_submission(&other_call));
+                assert_eq!(bridge_submission(&other_call), None);
             });
             ready_rx.recv().unwrap();
             *guard.0.write().unwrap() = Some(GuardianHalt {
@@ -814,7 +1058,7 @@ mod tests {
         let pool_guard = guard.clone();
         std::thread::scope(|scope| {
             let job = scope.spawn(move || {
-                submit_while_open(&pool_guard, async {
+                submit_while_open(&pool_guard, BridgeOperation::Worker, async {
                     start_tx.send(()).unwrap();
                     wake_rx.await.unwrap();
                     Ok::<(), PoolError>(())
@@ -835,19 +1079,28 @@ mod tests {
         use sp_core::offchain::testing::TestPersistentOffchainDB;
         let prefix = STORAGE_PREFIX;
         let lock = eth_bridge::STORAGE_WORKER_LOCK_KEY;
+        let marker = eth_bridge::STORAGE_PRIORITY_LEASE_ACTIVE_KEY;
         let plan = PriorityScanPlan::new(H256::repeat_byte(1), vec![100, 140]).unwrap();
         let state = plan.progress_key().to_vec();
         let passes = WorkerPasses::new(Some(plan));
         let mut db = TestPersistentOffchainDB::new();
+        db.set(prefix, marker, &[1]);
         assert_eq!(ETH_CURSOR, eth_bridge::eth_scan_cursor_key(0u32));
         db.set(prefix, ETH_CURSOR, &20u64.encode());
         db.set(prefix, ETH_RANGE_SIZE, &32u64.encode());
         db.set(prefix, ETH_RANGE_LIMIT, &(16u64, 0u64).encode());
         let mut a = passes.storage(db.clone());
         let mut b = passes.storage(db.clone());
+        assert_eq!(a.get(prefix, marker), None);
         assert_eq!(a.get(prefix, ETH_CURSOR), Some(20u64.encode()));
         assert!(!a.compare_and_set(prefix, ETH_CURSOR, Some(&20u64.encode()), &99u64.encode()));
         assert!(a.compare_and_set(prefix, lock, None, &[1]));
+        assert_eq!(a.get(prefix, marker), Some(vec![1]));
+        assert_eq!(b.get(prefix, marker), None);
+        a.remove(prefix, marker);
+        a.set(prefix, marker, &[0]);
+        assert!(!a.compare_and_set(prefix, marker, Some(&[1]), &[0]));
+        assert_eq!(OffchainStorage::get(&db, prefix, marker), Some(vec![1]));
         let reservation = OffchainStorage::get(&db, prefix, &state).unwrap();
         assert_eq!(a.get(prefix, ETH_CURSOR), Some(100u64.encode()));
         assert_eq!(a.get(prefix, ETH_RANGE_SIZE), Some(1u64.encode()));
@@ -879,12 +1132,14 @@ mod tests {
             Some(reservation.clone())
         );
         a.remove(prefix, lock);
+        assert_eq!(a.get(prefix, marker), None);
         assert_ne!(OffchainStorage::get(&db, prefix, &state), Some(reservation));
         assert_eq!(b.get(prefix, ETH_CURSOR), Some(20u64.encode()));
         assert_eq!(b.get(prefix, ETH_RANGE_SIZE), Some(32u64.encode()));
         assert_eq!(b.get(prefix, ETH_RANGE_LIMIT), Some((16u64, 0u64).encode()));
         assert_eq!(b.get(prefix, &other_network), Some(800u64.encode()));
         assert!(b.compare_and_set(prefix, lock, None, &[4]));
+        assert_eq!(b.get(prefix, marker), None);
         assert_eq!(b.get(prefix, ETH_CURSOR), Some(20u64.encode()));
         b.set(prefix, ETH_CURSOR, &25u64.encode());
         b.remove(prefix, lock);

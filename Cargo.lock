@@ -4471,6 +4471,7 @@ dependencies = [
  "sp-keystore",
  "sp-runtime",
  "sp-std",
+ "sp-trie",
  "tokio",
 ]
 
@@ -5421,7 +5422,7 @@ dependencies = [
 
 [[package]]
 name = "framenode"
-version = "4.8.18"
+version = "4.8.19"
 dependencies = [
  "assets",
  "assets-rpc",
@@ -5459,6 +5460,7 @@ dependencies = [
  "netlink-proto",
  "oracle-proxy-rpc",
  "pallet-multisig",
+ "pallet-scheduler",
  "pallet-sudo",
  "pallet-transaction-payment-rpc",
  "parity-db",
@@ -5512,6 +5514,7 @@ dependencies = [
  "sp-runtime-interface",
  "sp-state-machine",
  "sp-timestamp",
+ "sp-trie",
  "substrate-bip39 0.6.1",
  "substrate-build-script-utils",
  "substrate-frame-rpc-system",
@@ -5559,7 +5562,7 @@ dependencies = [
 
 [[package]]
 name = "framenode-runtime"
-version = "4.8.16"
+version = "4.8.19"
 dependencies = [
  "apollo-platform",
  "assets",

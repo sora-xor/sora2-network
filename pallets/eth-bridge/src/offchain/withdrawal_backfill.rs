@@ -4,9 +4,68 @@
 use super::*;
 use crate::{types, WITHDRAWAL_TOPIC};
 
+pub(super) const MAX_EVENTS_PER_PASS: usize = 8;
 const LIVE_PASSES: u8 = 7;
 const MAX_RANGE: u64 = 4096;
 const PAGES_BEFORE_GROWTH: u8 = 32;
+
+pub(super) fn validated_withdrawal_page<T: Config>(
+    contract: sp_core::H160,
+    from: u64,
+    to: u64,
+    logs: Vec<Log>,
+) -> Result<Vec<(u64, types::U256, H256, Log)>, Error<T>> {
+    let mut ordered = Vec::with_capacity(logs.len());
+    // Validate the response before recording any progress or submitting an import.
+    for log in logs {
+        ensure!(
+            !log.is_removed()
+                && log.address.0 == contract.0
+                && log.topics.first() == Some(&types::H256(WITHDRAWAL_TOPIC.0)),
+            Error::<T>::JsonDeserializationError
+        );
+        let height = log
+            .block_number
+            .ok_or(Error::<T>::EthTransactionIsPending)?
+            .as_u64();
+        let hash = H256(log.block_hash.ok_or(Error::<T>::EthTransactionIsPending)?.0);
+        let index = log.log_index.ok_or(Error::<T>::EthTransactionIsPending)?;
+        ensure!(
+            (from..=to).contains(&height)
+                && !hash.is_zero()
+                && log.transaction_hash.is_some_and(|tx| !tx.is_zero())
+                && log.transaction_index.is_some(),
+            Error::<T>::JsonDeserializationError
+        );
+        ordered.push((height, index, hash, log));
+    }
+    ordered.sort_unstable_by_key(|(height, index, _, _)| (*height, *index));
+    for pair in ordered.windows(2) {
+        let (a_height, a_index, a_hash, a) = &pair[0];
+        let (b_height, b_index, b_hash, b) = &pair[1];
+        ensure!(
+            a_height != b_height || (a_hash == b_hash && (a_index != b_index || a.same_event(b))),
+            Error::<T>::JsonDeserializationError
+        );
+    }
+    ordered.dedup_by(|a, b| (a.0, a.1) == (b.0, b.1));
+    Ok(ordered)
+}
+
+// eth_getLogs filters by the first topic. An indexed variant or a different
+// payload can occupy a real log position without representing Withdrawal(bytes32).
+// Discard it only after checking the page for conflicting data at that position.
+pub(super) fn withdrawal_candidate(
+    (height, index, block, log): (u64, types::U256, H256, Log),
+) -> Option<(u64, u64, H256, Log)> {
+    if log.topics.len() != 1 || log.data.0.len() != 32 {
+        return None;
+    }
+    // SORA v2 sidechain timepoints carry a u32 transaction index. Both
+    // backfill cursors persist the log ordinal as a u64.
+    u32::try_from(log.transaction_index?.as_u64()).ok()?;
+    Some((height, u64::try_from(index).ok()?, block, log))
+}
 
 #[derive(codec::Decode, Encode)]
 struct Backfill {
@@ -48,6 +107,14 @@ impl<T: Config> Pallet<T> {
         live_from: u64,
         current_eth_height: u64,
     ) -> bool {
+        // The priority scanner substitutes a temporary Ethereum cursor for this
+        // invocation. Only an ordinary turn can establish the historical gap.
+        if network_id == T::GetEthNetworkId::get()
+            && StorageValueRef::persistent(crate::STORAGE_PRIORITY_LEASE_ACTIVE_KEY).get::<bool>()
+                == Ok(Some(true))
+        {
+            return false;
+        }
         let contract = Self::bridge_contract_address(network_id);
         let key = format!("eth-bridge-ocw::withdrawal-backfill-v1-{network_id:?}-{contract:x}");
         let mut storage = StorageValueRef::persistent(key.as_bytes());
@@ -77,9 +144,11 @@ impl<T: Config> Pallet<T> {
             Self::load_bridge_logs(network_id, from, to, vec![types::H256(WITHDRAWAL_TOPIC.0)]);
         match result {
             Ok(logs) => {
-                if let Err(error) =
-                    Self::import_historical_withdrawal(network_id, &mut scan, from, to, logs)
-                {
+                let resume_key = format!("{key}:resume");
+                let resume = StorageValueRef::persistent(resume_key.as_bytes());
+                if let Err(error) = Self::import_historical_withdrawal(
+                    network_id, &mut scan, &resume, from, to, logs,
+                ) {
                     warn!("Retrying withdrawal backfill for network {network_id:?}, blocks {from}..={to}: {error:?}");
                 }
             }
@@ -99,43 +168,46 @@ impl<T: Config> Pallet<T> {
     fn import_historical_withdrawal(
         network_id: T::NetworkId,
         scan: &mut Backfill,
+        resume: &StorageValueRef<'_>,
         from: u64,
         to: u64,
-        logs: Vec<Log>,
+        mut logs: Vec<Log>,
     ) -> Result<(), Error<T>> {
         let contract = Self::bridge_contract_address(network_id);
-        let mut ordered = Vec::new();
-        for log in logs {
-            if log.address.0 != contract.0
-                || log.is_removed()
-                || log.topics.as_slice() != [types::H256(WITHDRAWAL_TOPIC.0)]
-                || log.data.0.len() != 32
-            {
-                continue;
-            }
-            let height = log
-                .block_number
-                .ok_or(Error::<T>::EthTransactionIsPending)?
-                .as_u64();
-            let index = u64::try_from(log.log_index.ok_or(Error::<T>::EthTransactionIsPending)?)
-                .map_err(|_| Error::<T>::InvalidUint)?;
-            ensure!(
-                (from..=to).contains(&height),
-                Error::<T>::JsonDeserializationError
-            );
-            if height == to && scan.before_log_index.is_some_and(|before| index >= before) {
-                continue;
-            }
-            ordered.push(((height, index), log));
-        }
-        ordered.sort_unstable_by_key(|(position, _)| core::cmp::Reverse(*position));
-
+        // The V3 scanner historically ignores entries outside its contract/topic
+        // filter and removed logs. Only mined withdrawals participate in this page.
+        logs.retain(|log| {
+            !log.is_removed()
+                && log.address.0 == contract.0
+                && log.topics.first() == Some(&types::H256(WITHDRAWAL_TOPIC.0))
+        });
+        let rows = validated_withdrawal_page::<T>(contract, from, to, logs)?;
+        // An older checkpoint has no block identity. Revisit that one block in
+        // full, as for a reorg or an interrupted two-key checkpoint write.
+        let before = scan.before_log_index.and_then(|limit| {
+            let (height, index, block) = resume.get::<(u64, u64, H256)>().ok().flatten()?;
+            (height == to && index == limit).then_some((limit, block))
+        });
+        let mut events = rows
+            .into_iter()
+            .rev()
+            .filter_map(withdrawal_candidate)
+            .filter(|(height, index, block, _)| {
+                *height != to
+                    || before.is_none_or(|(limit, saved)| *block != saved || *index < limit)
+            })
+            .enumerate()
+            .peekable();
         let mut seen = BTreeSet::new();
-        let mut events = ordered.into_iter().peekable();
-        while let Some(((height, index), log)) = events.next() {
-            if Self::import_withdrawal_log(&log, network_id, from..=to, &mut seen)?.is_some() {
+        while let Some((n, (height, index, block, log))) = events.next() {
+            let submitted =
+                Self::import_withdrawal_log(&log, network_id, from..=to, &mut seen)?.is_some();
+            if submitted {
                 info!("Submitted historical Hashi withdrawal from network {network_id:?}, block {height}, log {index}");
+            }
+            if submitted || n + 1 == MAX_EVENTS_PER_PASS {
                 if events.peek().is_some() {
+                    resume.set(&(height, index, block));
                     scan.next_block = Some(height);
                     scan.before_log_index = Some(index);
                     return Ok(());

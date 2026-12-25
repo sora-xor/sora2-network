@@ -601,70 +601,51 @@ fn should_reject_outgoing_transfer_when_any_asset_points_to_legacy_ethereum_xor_
 }
 
 #[test]
-fn should_fail_queued_outgoing_transfer_if_mapping_becomes_deprecated_before_approval() {
+fn should_reject_approval_if_a_queued_transfers_mapping_becomes_deprecated() {
     let (mut ext, state) = ExtBuilder::default().build();
 
     ext.execute_with(|| {
         let net_id = ETH_NETWORK_ID;
         let alice = get_account_id_from_seed::<sr25519::Public>("Alice");
-        let val_token = RegisteredSidechainToken::<Runtime>::get(net_id, VAL).unwrap();
-        Assets::mint_to(&VAL.into(), &alice, &alice, 1000u32.into()).unwrap();
+        let token = RegisteredSidechainToken::<Runtime>::get(net_id, XOR).unwrap();
+        Assets::mint_to(&XOR.into(), &alice, &alice, 1000u32.into()).unwrap();
 
         assert_ok!(EthBridge::transfer_to_sidechain(
             RuntimeOrigin::signed(alice.clone()),
-            VAL.into(),
+            XOR.into(),
             EthAddress::from_str("19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A").unwrap(),
             100_u32.into(),
             net_id,
         ));
         let (request, request_hash) = last_outgoing_request(net_id).unwrap();
         assert_eq!(
-            Assets::total_balance(&VAL.into(), &alice).unwrap(),
+            Assets::total_balance(&XOR.into(), &alice).unwrap(),
             900u32.into()
         );
 
-        DeprecatedSidechainTokens::<Runtime>::insert(net_id, val_token, true);
+        DeprecatedSidechainTokens::<Runtime>::insert(net_id, token, true);
 
-        let encoded = request.to_eth_abi(request_hash).unwrap();
-        let keypairs = &state.networks[&net_id].ocw_keypairs;
-        let additional = if EthBridge::is_additional_signature_needed(net_id, &request) {
-            1
-        } else {
-            0
-        };
-        let sigs_needed = majority(keypairs.len()) + additional;
-        for (_signer, account_id, seed) in keypairs.iter().take(sigs_needed) {
-            let secret = SecretKey::parse_slice(seed).unwrap();
-            let public = PublicKey::from_secret_key(&secret);
-            let msg = eth::prepare_message(encoded.as_raw());
-            let sig_pair = secp256k1::sign(&msg, &secret);
-            let signature_params = super::get_signature_params(&sig_pair);
-            assert_ok!(EthBridge::approve_request(
-                RuntimeOrigin::signed(account_id.clone()),
-                ecdsa::Public::from_raw(public.serialize_compressed()),
+        let (_, peer, seed) = &state.networks[&net_id].ocw_keypairs[0];
+        let (public, signature) = approval_params(&request, request_hash, seed);
+        let before = sp_io::storage::root(sp_runtime::StateVersion::V1);
+        assert_err_ignore_postinfo!(
+            EthBridge::approve_request(
+                RuntimeOrigin::signed(peer.clone()),
+                public,
                 request_hash,
-                signature_params,
+                signature,
                 net_id,
-            ));
-        }
+            ),
+            Error::RequestIsNotReady
+        );
+        assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), before);
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, request_hash),
-            Some(RequestStatus::Broken(
-                Error::DeprecatedLegacyXor.into(),
-                Error::PublicApprovalsRequireSettlement.into()
-            ))
+            Some(RequestStatus::Pending)
         );
-        assert!(!crate::RequestsQueue::<Runtime>::get(net_id).contains(&request_hash));
+        assert!(crate::RequestApprovals::<Runtime>::get(net_id, request_hash).is_empty());
         assert_eq!(
-            crate::RequestApprovals::<Runtime>::get(net_id, request_hash).len(),
-            sigs_needed
-        );
-        assert_eq!(
-            crate::RequestApprovers::<Runtime>::get(net_id, request_hash).len(),
-            sigs_needed
-        );
-        assert_eq!(
-            Assets::total_balance(&VAL.into(), &alice).unwrap(),
+            Assets::total_balance(&XOR.into(), &alice).unwrap(),
             900u32.into()
         );
     });
@@ -819,7 +800,7 @@ fn should_register_outgoing_transfer() {
 }
 
 #[test]
-fn abort_request_removes_all_duplicate_hashes_from_queue() {
+fn empty_approval_storage_cannot_authorize_a_transfer_refund() {
     let (mut ext, state) = ExtBuilder::default().build();
 
     ext.execute_with(|| {
@@ -837,33 +818,21 @@ fn abort_request_removes_all_duplicate_hashes_from_queue() {
         let request_hash = last_outgoing_request(net_id)
             .expect("outgoing request should exist")
             .1;
-        crate::RequestsQueue::<Runtime>::mutate(net_id, |queue| queue.push(request_hash));
-        assert_eq!(
-            crate::RequestsQueue::<Runtime>::get(net_id)
-                .iter()
-                .filter(|hash| **hash == request_hash)
-                .count(),
-            2
-        );
-
         let bridge_account = state.networks[&net_id].config.bridge_account_id.clone();
-        assert_ok!(EthBridge::abort_request(
-            RuntimeOrigin::signed(bridge_account),
-            request_hash,
-            Error::Cancelled.into(),
-            net_id,
-        ));
-        assert_eq!(
-            crate::RequestsQueue::<Runtime>::get(net_id)
-                .iter()
-                .filter(|hash| **hash == request_hash)
-                .count(),
-            0
+        assert!(crate::RequestApprovals::<Runtime>::get(net_id, request_hash).is_empty());
+        frame_support::assert_noop!(
+            EthBridge::abort_request(
+                RuntimeOrigin::signed(bridge_account),
+                request_hash,
+                Error::Cancelled.into(),
+                net_id,
+            ),
+            Error::PublicApprovalsRequireSettlement
         );
-        assert!(matches!(
+        assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net_id, request_hash),
-            Some(RequestStatus::Failed(_))
-        ));
+            Some(RequestStatus::Pending)
+        );
     });
 }
 
@@ -997,6 +966,26 @@ fn outgoing_approval_accepts_matching_signature_recovery_id_encodings() {
                 if raw_recovery_id {
                     signature.v -= 27;
                 }
+                if high_s {
+                    assert_err!(
+                        EthBridge::validate_outgoing_approval(
+                            &public, &hash, &signature, account, network,
+                        ),
+                        Error::InvalidSignature
+                    );
+                    assert_err_ignore_postinfo!(
+                        EthBridge::approve_request(
+                            RuntimeOrigin::signed(account.clone()),
+                            public,
+                            hash,
+                            signature,
+                            network,
+                        ),
+                        Error::InvalidSignature
+                    );
+                    assert!(crate::RequestApprovals::<Runtime>::get(network, hash).is_empty());
+                    return;
+                }
                 assert_ok!(EthBridge::validate_outgoing_approval(
                     &public, &hash, &signature, account, network,
                 ));
@@ -1052,7 +1041,7 @@ fn same_peer_malleated_signature_does_not_advance_quorum() {
             &ocw_public,
             account_id,
         ));
-        assert!(EthBridge::verify_message(
+        assert!(!EthBridge::verify_message(
             encoded.as_raw(),
             &malleated_signature,
             &ocw_public,
@@ -1080,7 +1069,7 @@ fn same_peer_malleated_signature_does_not_advance_quorum() {
         ));
 
         System::reset_events();
-        assert_err!(
+        assert_err_ignore_postinfo!(
             EthBridge::approve_request(
                 RuntimeOrigin::signed(account_id.clone()),
                 ocw_public,
@@ -1088,7 +1077,7 @@ fn same_peer_malleated_signature_does_not_advance_quorum() {
                 malleated_signature,
                 net_id,
             ),
-            Error::DuplicateApproval
+            Error::InvalidSignature
         );
         assert_eq!(
             crate::RequestApprovals::<Runtime>::get(net_id, &hash).len(),
@@ -1210,41 +1199,26 @@ fn failed_finalization_allows_fresh_approvals_after_resubmission() {
         Assets::unreserve(&XOR.into(), &bridge_account, amount).unwrap();
         System::reset_events();
 
-        let encoded = request.to_eth_abi(hash).unwrap();
         let keypairs = &state.networks[&net_id].ocw_keypairs;
-        let additional = if EthBridge::is_additional_signature_needed(net_id, &request) {
-            1
-        } else {
-            0
-        };
-        let sigs_needed = majority(keypairs.len()) + additional;
-
-        for (i, (_signer, account_id, seed)) in keypairs.iter().enumerate().take(sigs_needed) {
-            let secret = SecretKey::parse_slice(seed).unwrap();
-            let public = PublicKey::from_secret_key(&secret);
-            let msg = eth::prepare_message(encoded.as_raw());
-            let sig_pair = secp256k1::sign(&msg, &secret);
-            let signature_params = super::get_signature_params(&sig_pair);
-            assert_ok!(EthBridge::approve_request(
-                RuntimeOrigin::signed(account_id.clone()),
-                ecdsa::Public::from_raw(public.serialize_compressed()),
+        let encoded = request.to_eth_abi(hash).unwrap();
+        let (_, peer, seed) = &keypairs[0];
+        let (public, signature) = approval_params(&request, hash, seed);
+        assert_err_ignore_postinfo!(
+            EthBridge::approve_request(
+                RuntimeOrigin::signed(peer.clone()),
+                public,
                 hash,
-                signature_params,
-                net_id,
-            ));
-            if i + 1 == sigs_needed {
-                let event_hash = match last_event().expect("event expected") {
-                    RuntimeEvent::EthBridge(crate::Event::RequestFinalizationFailed(
-                        event_hash,
-                    ))
-                    | RuntimeEvent::EthBridge(crate::Event::CancellationFailed(event_hash)) => {
-                        event_hash
-                    }
-                    other => panic!("unexpected event: {:?}", other),
-                };
-                assert_eq!(event_hash, hash);
-            }
-        }
+                signature,
+                net_id
+            ),
+            Error::FailedToUnreserve
+        );
+        super::restore_stored_quorum(&state, &request, hash);
+        assert_ok!(EthBridge::finalize_approved_request(
+            RuntimeOrigin::signed(alice.clone()),
+            net_id,
+            hash
+        ));
 
         match crate::RequestStatuses::<Runtime>::get(net_id, &hash) {
             Some(RequestStatus::Failed(_)) | Some(RequestStatus::Broken(_, _)) => {}
@@ -1280,6 +1254,7 @@ fn failed_finalization_allows_fresh_approvals_after_resubmission() {
             "reset must clear approvers before retry"
         );
 
+        Assets::reserve(&XOR.into(), &bridge_account, amount).unwrap();
         crate::RequestStatuses::<Runtime>::insert(net_id, &hash, RequestStatus::Pending);
         crate::RequestsQueue::<Runtime>::mutate(net_id, |queue| queue.push(hash));
         System::reset_events();
@@ -1760,29 +1735,21 @@ fn public_outgoing_approvals_prevent_refund_and_failed_finalization_can_retry() 
         // Deprecation after preparation makes local finalization fail while the
         // already signed Ethereum payload and the reserved balance stay valid.
         crate::DeprecatedSidechainTokens::<Runtime>::insert(net, token, true);
-        for (index, (_, account, seed)) in
-            state.networks[&net].ocw_keypairs.iter().take(3).enumerate()
-        {
-            let (public, signature) = approval_params(&request, hash, seed);
-            assert_ok!(EthBridge::approve_request(
-                RuntimeOrigin::signed(account.clone()),
-                public,
+        super::restore_stored_quorum(&state, &request, hash);
+        frame_support::assert_noop!(
+            EthBridge::abort_request(
+                RuntimeOrigin::signed(bridge.clone()),
                 hash,
-                signature,
+                Error::Other.into(),
                 net
-            ));
-            if index == 0 {
-                frame_support::assert_noop!(
-                    EthBridge::abort_request(
-                        RuntimeOrigin::signed(bridge.clone()),
-                        hash,
-                        Error::Other.into(),
-                        net
-                    ),
-                    Error::PublicApprovalsRequireSettlement
-                );
-            }
-        }
+            ),
+            Error::PublicApprovalsRequireSettlement
+        );
+        assert_ok!(EthBridge::finalize_approved_request(
+            RuntimeOrigin::signed(alice.clone()),
+            net,
+            hash
+        ));
         assert_eq!(
             crate::RequestStatuses::<Runtime>::get(net, hash),
             Some(RequestStatus::Broken(
@@ -1804,9 +1771,9 @@ fn public_outgoing_approvals_prevent_refund_and_failed_finalization_can_retry() 
         let (public, signature) = approval_params(&request, hash, seed);
         frame_support::assert_noop!(
             EthBridge::validate_outgoing_approval(&public, &hash, &signature, peer, net),
-            Error::DuplicateApproval
+            Error::RequestIsNotReady
         );
-        frame_support::assert_noop!(
+        frame_support::assert_storage_noop!(assert_err_ignore_postinfo!(
             EthBridge::approve_request(
                 RuntimeOrigin::signed(peer.clone()),
                 public,
@@ -1814,8 +1781,8 @@ fn public_outgoing_approvals_prevent_refund_and_failed_finalization_can_retry() 
                 signature,
                 net
             ),
-            Error::DuplicateApproval
-        );
+            Error::RequestIsNotReady
+        ));
         frame_support::assert_noop!(
             EthBridge::abort_request(
                 RuntimeOrigin::signed(bridge.clone()),
@@ -1888,11 +1855,7 @@ fn zero_outgoing_transfer_is_rejected_before_nonce_queue_or_balance_changes() {
 
 #[test]
 fn guardian_halt_guard_denied_signature_retries_a_partial_approval_next_block() {
-    for (fail_submission, signing, accepted) in [
-        (false, &[false][..], false),
-        (true, &[false][..], false),
-        (false, &[true, false][..], true),
-    ] {
+    for fail_submission in [false, true] {
         let (mut ext, mut state) = ExtBuilder::default().build();
         ext.execute_with(|| {
             let net = ETH_NETWORK_ID;
@@ -1917,23 +1880,19 @@ fn guardian_halt_guard_denied_signature_retries_a_partial_approval_next_block() 
                 net
             ));
 
-            // Refuse signing the outer extrinsic, or refuse its submission and
-            // signing again to construct its persistent retry record.
+            // A refused outer signature creates neither a submission nor a cache entry,
+            // regardless of whether the pool would have accepted the extrinsic.
             state.set_should_fail_send_signed_transactions(fail_submission);
-            set_signed_transaction_creation_results(signing);
+            set_signed_transaction_creation_results(&[false]);
             state.run_next_offchain_worker_with_params(
                 crate::CONFIRMATION_INTERVAL,
                 frame_system::Pallet::<Runtime>::block_number() + 1,
                 false,
             );
-            assert_eq!(
-                state.pool_state.read().transactions.len(),
-                usize::from(accepted)
-            );
-            state.pool_state.write().transactions.clear();
+            assert!(state.pool_state.read().transactions.is_empty());
             assert_eq!(crate::RequestApprovals::<Runtime>::get(net, hash).len(), 1);
             assert!(state.pending_txs().is_empty());
-            let handled = format!("eth-bridge-ocw::handled-request-{:?}", hash);
+            let handled = EthBridge::handled_request_key(net, hash);
             assert_eq!(state.storage_read::<BlockNumber>(handled.as_bytes()), None);
 
             state.set_should_fail_send_signed_transactions(false);

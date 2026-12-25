@@ -171,14 +171,17 @@ fn ocw_only_halt_rejects_stored_requests_with_another_embedded_network() {
             .map_err(|error| error.error),
             crate::Error::<Runtime>::UnknownNetwork
         );
-        let mut cached = crate::offchain::SignedTransactionData::<Runtime>::new(
+        let cached = crate::offchain::SignedTransactionData::<Runtime>::new(
             H256::repeat_byte(26),
             None,
             call,
         );
-        let signer = EthBridge::get_signer().unwrap();
         let before = sp_io::storage::root(sp_runtime::StateVersion::V1);
-        assert!(!cached.resend(&signer));
+        let marker = EthBridge::handled_request_key(0, hash);
+        let local = sp_runtime::offchain::storage::StorageValueRef::persistent(marker.as_bytes());
+        local.set(&1u64);
+        cached.reschedule();
+        assert_eq!(local.get::<u64>().unwrap(), Some(1));
         assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), before);
         assert!(state.pool_state.read().transactions.is_empty());
 

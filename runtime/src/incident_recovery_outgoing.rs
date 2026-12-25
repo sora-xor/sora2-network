@@ -994,12 +994,27 @@ mod tests {
                     .try_into()
                     .unwrap()
             ));
-            let hash = H256::repeat_byte(99);
-            assert_ok!(crate::BridgeDataSigner::register_pending_approval(
-                crate::RuntimeOrigin::root(),
-                network,
-                hash
+            use frame_support::traits::Hooks;
+            System::set_block_number(10);
+            let message = bridge_types::substrate::BridgeCall::DataSigner(
+                bridge_types::substrate::DataSignerCall::AddPeer {
+                    peer: keys[0].public(),
+                },
+            );
+            assert_ok!(crate::SubstrateBridgeOutboundChannel::submit(
+                SubNetworkId::Liberland,
+                &frame_system::RawOrigin::Root,
+                &message.encode(),
+                ()
             ));
+            crate::SubstrateBridgeOutboundChannel::on_finalize(10);
+            let digest = bridge_types::types::AuxiliaryDigest {
+                logs: crate::LeafProvider::latest_digest().unwrap(),
+            };
+            let hash = H256(sp_io::hashing::keccak_256(&digest.encode()));
+            System::set_block_number(11);
+            crate::LeafProvider::on_initialize(11);
+            assert!(crate::BridgeDataSigner::pending_approval(network, hash));
             assert_ok!(crate::BridgeDataSigner::approve(
                 crate::RuntimeOrigin::none(),
                 network,
@@ -1203,17 +1218,23 @@ mod tests {
                 });
                 let hash = commitment.hash();
                 if authenticated {
-                    assert_ok!(crate::BridgeDataSigner::register_pending_approval(
-                        crate::RuntimeOrigin::root(),
-                        network,
-                        hash
-                    ));
-                    assert_ok!(crate::BridgeDataSigner::approve(
-                        crate::RuntimeOrigin::none(),
-                        network,
-                        hash,
-                        key.sign_prehashed(hash.as_fixed_bytes())
-                    ));
+                    // This archived record predates source-bound approval. Its signer
+                    // evidence must still authenticate the original recovery preimage.
+                    let storage_key = |item: &[u8]| {
+                        [
+                            frame_support::storage::storage_prefix(b"BridgeDataSigner", item)
+                                .to_vec(),
+                            network.encode(),
+                            hash.encode(),
+                        ]
+                        .concat()
+                    };
+                    let votes = std::collections::BTreeMap::from([(
+                        key.public(),
+                        key.sign_prehashed(hash.as_fixed_bytes()),
+                    )]);
+                    sp_io::storage::set(&storage_key(b"PendingApprovals"), &true.encode());
+                    sp_io::storage::set(&storage_key(b"Approvals"), &votes.encode());
                 }
                 let signer_state = (
                     crate::BridgeDataSigner::pending_approval(network, hash),

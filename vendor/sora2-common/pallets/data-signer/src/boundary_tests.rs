@@ -60,3 +60,26 @@ fn empty_overlap_check_is_a_read_only_noop_even_with_registered_peers() {
         assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), root);
     });
 }
+
+#[test]
+fn source_registration_needs_root_peers_and_a_supporting_guard() {
+    new_test_ext().execute_with(|| {
+        let network = GenericNetworkId::Sub(SubNetworkId::Liberland);
+        frame_support::assert_noop!(
+            Pallet::<Test>::register_source(frame_system::RawOrigin::None.into(), network, ()),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        frame_support::assert_noop!(
+            Pallet::<Test>::register_source(frame_system::RawOrigin::Root.into(), network, ()),
+            Error::<Test>::PalletNotInitialized
+        );
+        Peers::<Test>::insert(
+            network,
+            Pallet::<Test>::canonicalize_peers(peers(4), true).unwrap(),
+        );
+        frame_support::assert_noop!(
+            Pallet::<Test>::register_source(frame_system::RawOrigin::Root.into(), network, ()),
+            sp_runtime::DispatchError::Other("source registration unsupported")
+        );
+    });
+}

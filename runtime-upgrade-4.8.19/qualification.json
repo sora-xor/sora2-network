@@ -1,0 +1,373 @@
+{
+  "chain": "SORA v2",
+  "spec": 144,
+  "transactionVersion": 134,
+  "selectedRuntimeCodeHash": "0xd770ffd87981ff00626ec7017668a60aaa6a4aa8c9895bcb9a8914c8de045cce",
+  "runtimeSource": "7f9b78511d7bb6793b6ff7edf65cde88bf559733",
+  "releaseBase": "ef43cb3adf6bcf2071adb8d46e777689a2ee46b1",
+  "hostSource": "519aadd9e99493ebbeb2f10611b155b098d8ad8f",
+  "relayerSource": "da5a7db2c71268747ab0fb06c8fe7784bbc59417",
+  "releaseSourceManifestSha256": "62ed36c49e01610e2945dc9be8a149479c628413836d466224fffd82543f3593",
+  "releaseSourceInputs": 6175,
+  "productionRecoveryOverlaySha256": "b0a2c026fea1c33b524f8e0454881d5ab4cb94ae47a8d09fb59dc97ea3cb7a85",
+  "sdkRelease": {
+    "commit": "7f9b78511d7bb6793b6ff7edf65cde88bf559733",
+    "sourceManifestSha256": "62ed36c49e01610e2945dc9be8a149479c628413836d466224fffd82543f3593",
+    "compilerImage": "sha256:2634e632e8f182b1b5eede456a3b4845840f695be94512cc2e9d8a25e9b6e080",
+    "buildCommand": [
+      "cargo",
+      "build",
+      "--release",
+      "--locked",
+      "--offline",
+      "-p",
+      "framenode-runtime",
+      "--features",
+      "build-wasm-binary"
+    ],
+    "verifiedAtUtc": "2026-11-28T07:08:28.567866+00:00",
+    "buildLogSha256": "cc1e9762ef7fba88f5f7384198db1fe0cea5ded2af162bf5ab16fa6695decdc9",
+    "specVersion": 144,
+    "transactionVersion": 134,
+    "hashes": {
+      "framenode_runtime.wasm": "ab6c3f5500db50b16f659e4e1158adee6ccea5751e77ed4ee3ebdebcacfc6dc2",
+      "framenode_runtime.compact.wasm": "0deecf762d4ca7f7b1c9ae9a416630ec52b136bbf3582d10b843f1dab7d2e1c0",
+      "framenode_runtime.compact.compressed.wasm": "d53c8fd4b0bdc05afa664a129ed8eb998b55b140b98868c80716bf3240de490b"
+    },
+    "compressedBlake2b256": "d770ffd87981ff00626ec7017668a60aaa6a4aa8c9895bcb9a8914c8de045cce"
+  },
+  "macIndependentBuild": {
+    "manifestSha256": "62ed36c49e01610e2945dc9be8a149479c628413836d466224fffd82543f3593",
+    "byteComparison": {
+      "framenode_runtime.wasm": {
+        "linuxSha256": "ab6c3f5500db50b16f659e4e1158adee6ccea5751e77ed4ee3ebdebcacfc6dc2",
+        "macSha256": "45ee0986e586ffb6b6e0f9668f51683dca1c3f19a053e13a29e2074fffd8a2d9",
+        "identical": false
+      },
+      "framenode_runtime.compact.wasm": {
+        "linuxSha256": "0deecf762d4ca7f7b1c9ae9a416630ec52b136bbf3582d10b843f1dab7d2e1c0",
+        "macSha256": "ae705ccd1cfcac0382e78f83fde4db8806c85e9c1969bde75afdbf63d47831d9",
+        "identical": false
+      },
+      "framenode_runtime.compact.compressed.wasm": {
+        "linuxSha256": "d53c8fd4b0bdc05afa664a129ed8eb998b55b140b98868c80716bf3240de490b",
+        "macSha256": "a229787e3f82e68845907794d0ab17de6c6bedf522e180a952874a55344b26b9",
+        "identical": false
+      }
+    },
+    "runtimeVersionAndHostSignaturesMatch": true,
+    "linuxInterfaceReceiptSha256": "f7bb7544834da8f19ab34c740e00fea2a0b3d0be83dbe172c498dd9687fcf293",
+    "macInterfaceReceiptSha256": "ff510fadfe97ae1e4bcb2604b3a2ecff6fe6bc4a8e3003429edd1a2a48bf94b5"
+  },
+  "governanceDispatchReceiptSha256": "57bb0c4b54df2c0439fa1609eb4b2ced197bc48a7bcaffdf7d0ba3cfdd6cabf6",
+  "governancePredecessors": [
+    {
+      "spec": 142,
+      "transactionVersion": 134,
+      "metadataSha256": "d25b8a1a50b520fa3f8820db1dfbeaffcf7e8b5f581c8d6f63929607b6912a38",
+      "calls": [
+        {
+          "name": "system.setCode",
+          "index": "0x0002",
+          "bytes": 2282226,
+          "payloadBytes": 2282220
+        },
+        {
+          "name": "preimage.notePreimage",
+          "index": "0x3800",
+          "bytes": 2282232,
+          "payloadBytes": 2282226
+        }
+      ]
+    },
+    {
+      "spec": 143,
+      "transactionVersion": 134,
+      "metadataSha256": "7fdaed82611e576a010176912f5a743a3c6da204a9156ab9b878b0fb7e2fd33a",
+      "calls": [
+        {
+          "name": "system.setCode",
+          "index": "0x0002",
+          "bytes": 2282226,
+          "payloadBytes": 2282220
+        },
+        {
+          "name": "preimage.notePreimage",
+          "index": "0x3800",
+          "bytes": 2282232,
+          "payloadBytes": 2282226
+        }
+      ]
+    }
+  ],
+  "clippy": {
+    "hostSource": "519aadd9e99493ebbeb2f10611b155b098d8ad8f",
+    "profiles": {
+      "mainnet": {
+        "completed": true,
+        "logSha256": "885c9a80fa7a4e3f31b62a2cf56800915204823c23a5fb2511262254a4e21189"
+      },
+      "try-runtime": {
+        "completed": true,
+        "logSha256": "dedc570a73f8ebe48a81af40f09a1d6e3e95f994100882a7e604a258c3d97c15"
+      }
+    }
+  },
+  "macHostTestsOnSelectedLinuxWasm": [
+    {
+      "test": "bridge_priority_wasm_tests::spec144_batch_deposit_quorum_credits_each_receipt_log_once",
+      "passed": 1,
+      "ignored": 0,
+      "logSha256": "dc9526235a3a18554d625973832da74b45ed887e2b563a03906ed6a49e0b2ce3",
+      "receiptSha256": "589cc4e97ef75222ba70c2bcce69d26ce893cbd5af5fb4017b2cdd364e715194"
+    },
+    {
+      "test": "governed_peer_admission_wasm_tests::spec144_preserves_registered_raw_peer_receipt_and_admits_the_other_scoped_leg",
+      "passed": 1,
+      "ignored": 0,
+      "logSha256": "27b879a5d07d2943e4b1d5e4b3db46dc76057be4d7a025a0a9e7c4be16e951ee"
+    }
+  ],
+  "legacyCompatMigrationOnSelectedWasm": {
+    "runtimeSource": "7f9b78511d7bb6793b6ff7edf65cde88bf559733",
+    "codeHash": "0xd770ffd87981ff00626ec7017668a60aaa6a4aa8c9895bcb9a8914c8de045cce",
+    "receiptSha256": "9dba91b2b5024a966f9ee1767a851396e5b7b0faf302bf7bfab3fbe8e471b1fb",
+    "sourceSha256": "71889b4c864bb53a9f0981d5f3ffc1d216c63cce9d90f6388b0b78530eef280d",
+    "runnerSha256": "d673a91e2fba4fa832c9ca6b70044b1cd539c99ec7fd7e6147a06fe63994e637",
+    "logSha256": "308296dd3ef658711b5caf0fe944c083474a712e4817eed903b9092f0b1d5b4e",
+    "logPath": "evidence/spec144-legacy-peer-cutover.log",
+    "cases": [
+      {
+        "authorityIndexRead": false,
+        "blocks": 21,
+        "bothOperationSlotsBound": false,
+        "case": "preexisting_readiness",
+        "cutoverUnreadable": true,
+        "newSigningDigests": 0,
+        "pendingSubjectPreserved": true,
+        "predecessorSpec": 142,
+        "readinessFlagsPreserved": true,
+        "retainedApprovalsPerLeg": 3,
+        "retainedRecordsAndVotesUnchanged": true,
+        "rotationPairBound": false,
+        "status": "passed",
+        "successorSpec": 144
+      },
+      {
+        "authorityIndexRead": true,
+        "blocks": 22,
+        "bothOperationSlotsBound": true,
+        "case": "spec142_padded",
+        "cutoverUnreadable": false,
+        "newSigningDigests": 0,
+        "pendingSubjectPreserved": true,
+        "predecessorSpec": 142,
+        "readinessFlagsPreserved": true,
+        "retainedApprovalsPerLeg": 3,
+        "retainedRecordsAndVotesUnchanged": true,
+        "rotationPairBound": true,
+        "status": "passed",
+        "successorSpec": 144
+      },
+      {
+        "authorityIndexRead": true,
+        "blocks": 22,
+        "bothOperationSlotsBound": false,
+        "case": "wrong_domain",
+        "cutoverUnreadable": true,
+        "newSigningDigests": 0,
+        "pendingSubjectPreserved": true,
+        "predecessorSpec": 142,
+        "readinessFlagsPreserved": true,
+        "retainedApprovalsPerLeg": 3,
+        "retainedRecordsAndVotesUnchanged": true,
+        "rotationPairBound": false,
+        "status": "passed",
+        "successorSpec": 144
+      }
+    ]
+  },
+  "nativeAndRuntimeTests": {
+    "HashiAndRuntime": [
+      {
+        "passed": 590,
+        "ignored": 0
+      },
+      {
+        "passed": 556,
+        "ignored": 6
+      }
+    ],
+    "LiberlandSignerAndChannel": [
+      {
+        "passed": 58,
+        "ignored": 0
+      },
+      {
+        "passed": 32,
+        "ignored": 0
+      }
+    ],
+    "hashiCodecPassed": 11,
+    "receiptAndDepositRegressions": [
+      "offchain::handle::attacker_attribution::singleton_receipt_rejects_indexed_hints_and_preserves_the_raw_payment",
+      "offchain::handle::attacker_attribution::changed_first_receipt_ordinal_cannot_rebind_a_pending_sibling_import",
+      "offchain::peer_receipt::tests::replay::a_failed_first_deposit_preserves_registered_and_fresh_scoped_peer_legs",
+      "offchain::peer_receipt::tests::replay::the_worker_retires_a_superseded_pending_raw_hint_and_registers_its_scoped_successor"
+    ],
+    "compatCutoverRegressions": [
+      "cutover::tests::cutover_verifies_unqueued_compat_approvals_over_the_preimage_spec_142_signed",
+      "cutover::tests::cutover_binds_a_queued_pair_whose_compat_leg_carries_spec_142_approvals",
+      "cutover::tests::cutover_holds_an_unbindable_unqueued_change_without_searching",
+      "cutover::tests::cutover_accepts_only_packed_compat_removal_votes_from_surviving_peers",
+      "cutover::tests::queued_cutover_preserves_existing_legacy_pair_bindings_and_refuses_conflicts"
+    ]
+  },
+  "testLogSha256": {
+    "native-suites.log": "1f6d9bfa1b038074dc2986c7b34b1f85732bf1ef677176eb941f4a72c4236dfe",
+    "substrate-suites.log": "4598a026d654cb635408cb775ecbfab3a93c44d715cb37861dc357f64764ee0f",
+    "hashi-codec-final.log": "6775950949ca1e194989858029658eb2457085ba556d7a05a1cd99679795ec9e"
+  },
+  "mainnetFork": {
+    "base": {
+      "hash": "0x70395805c9b33244fb13620754755f696b794bbcc4a073dfbc52379d36b1d500",
+      "number": 28486461,
+      "spec": 142,
+      "codeHash": "0xd601b781566850086b9341552bcde75b43902665a01fc94897da2adf3cac9a26",
+      "nodeVersion": "4.8.13-0acfac57d-x86_64-unknown-linux-gnu"
+    },
+    "checksPassed": 19,
+    "receiptSha256": "8322ae0407f5fd860c11e534997f7fb45ae846d5d5c2cb10f1b22c34b9857943",
+    "independentReviewSha256": "17c628ba3336fc232d070388c40e39d571692a519a86ae74e6b6b25d310a45af",
+    "completedAtLocalBlock": 28486485,
+    "execution": "Local fork, simulated signers, offchain workers disabled."
+  },
+  "liberlandRehearsal": {
+    "historicalBatches": 20,
+    "eligible": 16,
+    "heldBatches": [
+      1328,
+      1329,
+      1330,
+      1344
+    ],
+    "recoveryControlsChecked": 146,
+    "receiptSha256": "ef9ba50431d8e9f88daf39900aa4555d85dd0092a0fe63ff70ccc5da1225d6fb",
+    "witnessSha256": "8896d3b48ac3386f3ffd620f51951503abf25f0d3bf57b081ecfcd6d5a3ce280",
+    "offlineActiveCutoverTests": 21,
+    "cutoverLogSha256": "76bb8cc40b9ed67e8112c34e664eb42d9965b977e6ec0029cb64fa4901aa47c4"
+  },
+  "executables": {
+    "distributionManifestSha256": "e1bb87b74e1e6ec898223b583b55d648b72f20cb16e75aefd6328b3e16166203",
+    "nodeSha256": "3d931c58b404141920298605614aee38e3afaed4825b5776bbf09482d5d2ef55",
+    "nodeArchiveSha256": "ac86f423fdd57733d019689d439f7135401a05c037da62b14abfc26ce0028e1c",
+    "hashiNodeDefaultSuite": [
+      {
+        "passed": 130,
+        "ignored": 9
+      }
+    ],
+    "hashiRequiredWasmTestsRunSeparately": 7,
+    "hashiPredecessorTestsRunSeparately": 2,
+    "selectedWasmExactTests": {
+      "spec144BatchDepositTestPassed": "bridge_priority_wasm_tests::spec144_batch_deposit_quorum_credits_each_receipt_log_once",
+      "spec144GovernedPeerAdmissionTestPassed": "governed_peer_admission_wasm_tests::spec144_preserves_registered_raw_peer_receipt_and_admits_the_other_scoped_leg",
+      "spec144OutgoingTestPassed": "ocw_only_halt_wasm_tests::spec144_outgoing_approval_digest_binds_v3_and_refuses_legacy_or_quarantined_requests",
+      "spec144PaidWithdrawalsTestPassed": "bridge_priority_wasm_tests::spec144_backfills_both_paid_hashi_withdrawals_through_quorum",
+      "spec144ReceiptTestPassed": "bridge_priority_wasm_tests::spec144_worker_authenticates_a_confirmed_deposit_and_rejects_replaced_or_early_receipts"
+    },
+    "selectedWasmResults": [
+      {
+        "test": "bridge_priority_wasm_tests::spec144_worker_authenticates_a_confirmed_deposit_and_rejects_replaced_or_early_receipts",
+        "passed": 1,
+        "ignored": 0,
+        "logSha256": "96852709c411bd4038acb3860fa85311d1287c7bfd538249802633602c79f924"
+      },
+      {
+        "test": "ocw_only_halt_wasm_tests::spec144_outgoing_approval_digest_binds_v3_and_refuses_legacy_or_quarantined_requests",
+        "passed": 1,
+        "ignored": 0,
+        "logSha256": "4c361087b9441275cb26937c1d7d42e361633ce01846a9c4bfc883a9138f9d98"
+      },
+      {
+        "test": "bridge_priority_wasm_tests::spec144_backfills_both_paid_hashi_withdrawals_through_quorum",
+        "passed": 1,
+        "ignored": 0,
+        "logSha256": "ea21b9806e6fd1884d05eece4791b265b1ca0a6e383f2e6450dbffcab826b498"
+      },
+      {
+        "test": "bridge_priority_wasm_tests::spec144_batch_deposit_quorum_credits_each_receipt_log_once",
+        "passed": 1,
+        "ignored": 0,
+        "logSha256": "3358137f9c781e8a2743edd1b6c46343aac105152c721036fd79e3e6286f05ed",
+        "logPath": "evidence/spec144-batch-deposit.log"
+      },
+      {
+        "test": "governed_peer_admission_wasm_tests::spec144_preserves_registered_raw_peer_receipt_and_admits_the_other_scoped_leg",
+        "passed": 1,
+        "ignored": 0,
+        "logSha256": "fb733abbdc8afc49662c1b655d2ab510c667f10ebed7ddf1155c1b8edb2d0ecb"
+      }
+    ],
+    "spec142PredecessorTestsPassed": [
+      "bridge_priority_wasm_tests::spec142_continuation_obeys_confirmations_and_rejects_a_replaced_receipt",
+      "bridge_priority_wasm_tests::spec142_priority_pass_checks_the_receipt_and_submits_a_canonical_import_only_to_the_test_pool"
+    ],
+    "publishedSpec142WasmSha256": "6c1d8a0129f144bea4d3498d1fc2c0baf86ab937f401d1103e6eabfc28a90a27",
+    "spec142PredecessorLogSha256": "91ba350e9a06b10653635d6b676676ad81b826fec809a37ef5a6b6f7e91f96e2",
+    "nodeQualificationSha256": "8897c02206c814ac19a66c03510b13387e1bddc2ee22351d95c6e5d26b42dd1f",
+    "nodeSuiteLogSha256": "7f2e07e9c0932d70a177aa6def9d14945f04f168069105d3e90365173706d010",
+    "nodeSourceManifestSha256": "ab6323f6bc399e34ad5f22de110755abd9f2a3424b50a3178c2655f92a8c13db",
+    "liberlandRelayerSha256": "8b8080e523751c741cbae3bc7e6ee5cb7f470ded8a35413e84648dce3e9a5266",
+    "liberlandRelayerDefaultSuite": [
+      {
+        "passed": 182,
+        "ignored": 2
+      }
+    ],
+    "liberlandRelayerHistoricalTestRunSeparately": 1,
+    "relayerHistoricalWasmTest": {
+      "test": "relay::liberland_attestation::tests::historical_wasm_source_records_match_relayer_authorization",
+      "passed": 1,
+      "ignored": 0,
+      "logSha256": "f7f1b8ea17450eb824f059ca20764758de66535df07855b9939fcbc64104d948"
+    },
+    "relayerSuiteLogSha256": "c4fd7c8079cfd275641becd764aea5829dd905c18039ea22b9b7965564c16c80",
+    "relayerArchiveSha256": "5fed8cbed78f6266075aa6a5d22086b5c551414e9d92e027307291dcebe455ab",
+    "relayerSourceManifestSha256": "c467cedc88a31ca9b326ce970813c02a227e652616a46f84343f98472475e4c3",
+    "relayerQualificationSha256": "12dbf2aa492bb57bb5894fa85f9f229ae0fb0c4d016763b842414322a423ec22",
+    "linuxDisposableFinalizedRpcReceiptSha256": "8e6adaa7771e39d38f3be35cef29cb2bdfa2a259ef08aac86a7af0a347a6029a",
+    "disposableFinalizedRpc": {
+      "4.8.18": {
+        "elfSha256": "22b1c2b798440a27d63122d376201bbc3ffd04a1f1bf99e6c0ef3d6d89235c12",
+        "receiptSha256": "a6d6bf0bab4b0b288191e6167f41e39eaa22b42ca792de5344324206aa620c95",
+        "fixtureSha256": "578adae894d0f7deb23e9e358ef5aad512af95749aecabe5cbdb760049c9f7fb",
+        "checkedAt": "2026-11-28T15:01:21.659000+00:00",
+        "finalizedHead": "0x1bd9920bb42ead95febe3cebd516c72f1ab19ba59af674c5a137949b26e8c5d1",
+        "codeHash": "0xd770ffd87981ff00626ec7017668a60aaa6a4aa8c9895bcb9a8914c8de045cce",
+        "method": "EthBridgeSigningApi_outgoing_approval_digest",
+        "request": "0x496e93b2504d6d276a178c843af9337410faeef3207b02706d44eb1219d1ff30",
+        "digest": "0x40c0f474d91b01832be12265c0b1f33ea8eb95b3e9139693bd046b416d130b21",
+        "distinctDisposablePeers": 3
+      },
+      "4.8.19": {
+        "elfSha256": "3d931c58b404141920298605614aee38e3afaed4825b5776bbf09482d5d2ef55",
+        "receiptSha256": "8e6adaa7771e39d38f3be35cef29cb2bdfa2a259ef08aac86a7af0a347a6029a",
+        "fixtureSha256": "578adae894d0f7deb23e9e358ef5aad512af95749aecabe5cbdb760049c9f7fb",
+        "checkedAt": "2026-11-28T14:59:10.221173+00:00",
+        "finalizedHead": "0x1bd9920bb42ead95febe3cebd516c72f1ab19ba59af674c5a137949b26e8c5d1",
+        "codeHash": "0xd770ffd87981ff00626ec7017668a60aaa6a4aa8c9895bcb9a8914c8de045cce",
+        "method": "EthBridgeSigningApi_outgoing_approval_digest",
+        "request": "0x496e93b2504d6d276a178c843af9337410faeef3207b02706d44eb1219d1ff30",
+        "digest": "0x40c0f474d91b01832be12265c0b1f33ea8eb95b3e9139693bd046b416d130b21",
+        "distinctDisposablePeers": 3
+      }
+    },
+    "controlledInputTests": {
+      "passed": 2,
+      "ignored": 0,
+      "note": "Two further tests on the selected Wasm use controlled inputs. The tests and their inputs are not part of this release."
+    }
+  },
+  "disposablePeerFixtureSha256": "578adae894d0f7deb23e9e358ef5aad512af95749aecabe5cbdb760049c9f7fb"
+}

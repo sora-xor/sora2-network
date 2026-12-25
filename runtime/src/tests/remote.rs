@@ -221,21 +221,6 @@ fn assert_eth_bridge_rehearsal_starts_from_live_4_8_8() {
     );
 }
 
-fn incoming_replay_key(request: &eth_bridge::requests::IncomingRequest<Runtime>) -> sp_core::H256 {
-    use eth_bridge::requests::IncomingRequest;
-
-    match request {
-        IncomingRequest::Transfer(request) => request.tx_hash,
-        IncomingRequest::AddToken(request) => request.tx_hash,
-        IncomingRequest::ChangePeers(request) => request.tx_hash,
-        IncomingRequest::CancelOutgoingRequest(request) => request.initial_request_hash,
-        IncomingRequest::MarkAsDone(request) => request.initial_request_hash,
-        IncomingRequest::PrepareForMigration(request) => request.tx_hash,
-        IncomingRequest::Migrate(request) => request.tx_hash,
-        IncomingRequest::ChangePeersCompat(request) => request.tx_hash,
-    }
-}
-
 fn assert_eth_bridge_replay_index_is_consistent() {
     let mut incoming_by_replay_key =
         BTreeMap::<(NetworkId, sp_core::H256), Vec<sp_core::H256>>::new();
@@ -255,7 +240,7 @@ fn assert_eth_bridge_replay_index_is_consistent() {
             incoming.network_id(),
             "EthBridge incoming request is stored under the wrong network"
         );
-        let replay_key = incoming_replay_key(incoming);
+        let replay_key = incoming.replay_key();
         incoming_by_replay_key
             .entry((network_id, replay_key))
             .or_default()

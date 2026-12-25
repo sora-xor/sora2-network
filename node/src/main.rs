@@ -55,10 +55,13 @@ mod eth_bridge_metrics;
 #[cfg(feature = "private-net")]
 mod fork_off;
 mod guardian_halt;
+mod hashi_peer_readiness;
 // This fixture uses mainnet genesis; the mainnet release harness still executes
 // the actual-Wasm gate independently of private-network feature checks.
 #[cfg(all(test, not(feature = "private-net")))]
 mod bridge_priority_wasm_tests;
+#[cfg(all(test, not(feature = "private-net")))]
+mod governed_peer_admission_wasm_tests;
 #[cfg(all(test, not(feature = "private-net")))]
 mod ocw_only_halt_wasm_tests;
 mod recovery;

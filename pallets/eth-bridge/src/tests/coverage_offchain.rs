@@ -104,11 +104,16 @@ fn control_events_are_parsed_only_for_the_expected_request_kind() {
             EthBridge::parse_main_event(0, &[log.clone()], IncomingTransactionRequestKind::Migrate),
             Err(Error::UnknownEvent)
         );
+        assert_eq!(
+            EthBridge::parse_main_event(0, &[log.clone()], IncomingTransactionRequestKind::AddPeer),
+            Err(Error::UnknownEvent)
+        );
         log.data = vec![1].into();
         assert_eq!(
             EthBridge::parse_main_event(0, &[log.clone()], IncomingTransactionRequestKind::AddPeer),
             Err(Error::EthAbiDecodingError)
         );
+        log.data.0.clear();
         log.topics = vec![crate::types::H256(hex!(
             "5389de9593f75e6515eefa796bd2d3324759f441f2c9b2dcda0efb25190378ff"
         ))];

@@ -215,6 +215,7 @@ parameter_types! {
 impl bridge_inbound_channel::Config for Test {
     type Verifier = MockVerifier;
     type MessageDispatch = MockMessageDispatch;
+    type DeliveryObserver = ();
     type ResponseCapacity = TestResponseCapacity;
     type UnsignedLongevity = ConstU64<100>;
     type UnsignedPriority = ConstU64<100>;

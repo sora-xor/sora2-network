@@ -68,6 +68,7 @@ mod outgoing_tranfser;
 mod peer;
 mod recovery_bootstrap;
 mod rpc;
+mod val_reapproval;
 
 pub(crate) type Error = crate::Error<Runtime>;
 pub(crate) type Assets = assets::Pallet<Runtime>;
@@ -105,6 +106,26 @@ fn get_signature_params(
     };
     params.v += 27;
     params
+}
+
+/// Simulate a request whose approvals were already public before the runtime upgrade.
+fn restore_stored_quorum(state: &State, request: &OutgoingRequest<Runtime>, hash: H256) {
+    let network = request.network_id();
+    let encoded = request.to_eth_abi(hash).unwrap();
+    let message = eth::prepare_message(encoded.as_raw());
+    let peers = &state.networks[&network].ocw_keypairs;
+    let quorum = majority(peers.len())
+        + usize::from(EthBridge::is_additional_signature_needed(network, request));
+    for (_, peer, seed) in peers.iter().take(quorum) {
+        let secret = SecretKey::parse_slice(seed).unwrap();
+        let signature = get_signature_params(&secp256k1::sign(&message, &secret));
+        crate::RequestApprovals::<Runtime>::mutate(network, hash, |proofs| {
+            proofs.insert(signature)
+        });
+        crate::RequestApprovers::<Runtime>::mutate(network, hash, |peers| {
+            peers.insert(peer.clone())
+        });
+    }
 }
 
 pub fn last_event() -> Option<RuntimeEvent> {

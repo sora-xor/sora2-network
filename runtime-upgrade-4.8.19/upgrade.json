@@ -1,0 +1,30 @@
+{
+  "chain": "SORA v2",
+  "specName": "sora-substrate",
+  "genesis": "0x7e4e32d0feafd4f9c9414b0be86373f9a1efa904809b683453a9af6856d38ad5",
+  "runtime": {
+    "release": "4.8.19",
+    "file": "framenode-runtime-4.8.19-spec144.compact.compressed.wasm",
+    "spec": 144,
+    "transactionVersion": 134,
+    "codeHash": "0xd770ffd87981ff00626ec7017668a60aaa6a4aa8c9895bcb9a8914c8de045cce",
+    "bytes": 2282220,
+    "sha256": "d53c8fd4b0bdc05afa664a129ed8eb998b55b140b98868c80716bf3240de490b"
+  },
+  "verifiedPredecessorMetadataSha256": {
+    "142": "d25b8a1a50b520fa3f8820db1dfbeaffcf7e8b5f581c8d6f63929607b6912a38",
+    "143": "7fdaed82611e576a010176912f5a743a3c6da204a9156ab9b878b0fb7e2fd33a"
+  },
+  "calls": {
+    "system-set-code.scale": {
+      "bytes": 2282226,
+      "blake2_256": "0x88c2fb01b089c6067262a869440e9042428365801030ed7c4fdcc765ffbd9ef1",
+      "sha256": "8874f9b57798b60e3d5134f0d2d3ec7ac02be0ccd519aaf339ddfd9271b6d162"
+    },
+    "preimage-note-preimage.scale": {
+      "bytes": 2282232,
+      "blake2_256": "0xff2e6237b7fc04d88383b10c32b40b4bec81766631af7c28c00af02fdddb185e",
+      "sha256": "e4f7edc79043f91490093e67113d409370be7ec85087b599847e689dfa0fc67b"
+    }
+  }
+}

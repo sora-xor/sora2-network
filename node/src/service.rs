@@ -570,6 +570,7 @@ pub fn new_partial(
         );
     }
 
+    let mut hashi_readiness = None;
     if let Some((marker, peer_config)) = bridge_bootstrap {
         let mut storage = backend.offchain_storage().ok_or_else(|| {
             ServiceError::Other(
@@ -635,6 +636,18 @@ pub fn new_partial(
         } else {
             Default::default()
         };
+        if let Some(params) = peer_config.networks.get(&0) {
+            hashi_readiness = crate::hashi_peer_readiness::Bootstrap::new(
+                &marker,
+                params,
+                config
+                    .rpc
+                    .addr
+                    .iter()
+                    .flatten()
+                    .map(|endpoint| endpoint.listen_addr),
+            );
+        }
         let network_ids = initialize_bridge_offchain_storage(
             &mut storage,
             &marker,
@@ -801,6 +814,7 @@ pub fn new_partial(
         let client = client.clone();
         let pool = transaction_pool.clone();
         let backend = backend.clone();
+        let keystore = keystore_container.keystore();
 
         move |subscription_executor| -> Result<crate::rpc::RpcExtension, sc_service::Error> {
             let deps = crate::rpc::FullDeps {
@@ -815,7 +829,16 @@ pub fn new_partial(
                 },
             };
 
-            let rpc = crate::rpc::create_full(deps)?;
+            let mut rpc = crate::rpc::create_full(deps)?;
+            if let (Some(identity), Some(storage)) = (&hashi_readiness, backend.offchain_storage())
+            {
+                let keystore = keystore.clone();
+                identity
+                    .register(&mut rpc, storage, move |public| {
+                        keystore.has_keys(&[(public.to_vec(), eth_bridge::KEY_TYPE)])
+                    })
+                    .map_err(|error| ServiceError::Other(error.to_string()))?;
+            }
 
             #[cfg(feature = "wip")]
             let rpc = crate::rpc::add_wip_rpc(rpc, client.clone())?;
