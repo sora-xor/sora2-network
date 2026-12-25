@@ -66,6 +66,7 @@ mod governed_peer_admission_wasm_tests;
 mod ocw_only_halt_wasm_tests;
 mod recovery;
 mod recovery_acknowledgement;
+mod recovery_bootnodes;
 mod recovery_evidence;
 mod recovery_hashi;
 mod rpc;

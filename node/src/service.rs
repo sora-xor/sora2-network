@@ -988,6 +988,13 @@ where
             "BEEFY must remain disabled for production recovery".into(),
         ));
     }
+    if framenode_chain_spec::recovery::config(&*config.chain_spec).is_some() {
+        crate::recovery_bootnodes::refresh(
+            config.chain_spec.boot_nodes(),
+            &mut config.network.boot_nodes,
+        )
+        .map_err(ServiceError::Other)?;
+    }
     resolve_libp2p_bootnodes(&mut config);
 
     let genesis_hash = client
