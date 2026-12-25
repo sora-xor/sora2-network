@@ -1,4 +1,11 @@
-sora2-network
-framenode
-*.tar.gz
-*.tar.zst
+*
+!framenode
+!LICENSE
+!sora-recovery
+!sora-nexus-recovery-28191817.json
+!sora-nexus-recovery-work-bundle/
+!sora-nexus-recovery-work-bundle/**
+!README.md
+!SHA256SUMS
+!Dockerfile
+!.dockerignore

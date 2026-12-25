@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SORA Nexus recovery restart kit for chain sora-nexus-recovery-28191817.
+# SORA v2 recovery restart kit for chain sora-nexus-recovery-28191817.
 #
 #   sora-recovery build                           compile the release node from source
 #   sora-recovery unpack SNAPSHOT --base-path DIR  check and unpack the validator snapshot
@@ -10,14 +10,16 @@
 set -euo pipefail
 
 SOURCE_REPOSITORY=https://github.com/sora-xor/sora2-network.git
-SOURCE_COMMIT=fb3ff0a3bf19d626ed277e2cddb030ee8dfb380c
+SOURCE_COMMIT=36ee268742774ced69e0fef62272e9e4d6107655
 SNAPSHOT_FILE=sora-nexus-recovery-28191817-db.tar.zst
-SNAPSHOT_BYTES=13520362665
-SNAPSHOT_SHA256=7001fa93c25dadb6d20b883d9b198925f4527fcea09040047505a56ca1f03252
-SPEC_SHA256=98e5a5c5a50693ea967c648e2af41d7de3987eb1145a15b729502c3381bc2107
-BUNDLE_SHA256=bb69bf5f9005782290b22ad2dbea94dd59fb31a182e593f68cd7c3fdbb9ae9e0
+SNAPSHOT_BYTES=13520362701
+SNAPSHOT_SHA256=b1a6cfaeb4aad3cde4ea6c143cd56a50059df582aaa29c86620eefa1508c6b15
+SPEC_SHA256=48aff4784d0fe085f6f61adef1e1db22538220bd447a58d5edde2a637f96a31e
+BUNDLE_SHA256=ff68e6e64597c61b6c255877ddc5715475d52ae19bd9c50179f02ad1868220ab
 CHAIN=sora-nexus-recovery-28191817
 OLD_CHAIN=sora-substrate-main-net
+POLICY_SHA256=b0a2c026fea1c33b524f8e0454881d5ab4cb94ae47a8d09fb59dc97ea3cb7a85
+NODE_SHA256=4ca3d19c201f685b21480a14078ec52f00de3d4f8217a69996f8bf99054fec2d
 
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 KIT=$(cd -- "$(dirname -- "$SELF")" && pwd)
@@ -38,10 +40,11 @@ sha256() {
 
 usage() {
   cat <<EOF
-SORA Nexus recovery restart kit for chain $CHAIN.
+SORA v2 recovery restart kit for chain $CHAIN.
 
   sora-recovery build [--source DIR]
-      Compile framenode from $SOURCE_REPOSITORY
+      For release engineers with SORA_RECOVERY_POLICY set to the approved
+      policy file. Compile framenode from $SOURCE_REPOSITORY
       at commit $SOURCE_COMMIT into this kit.
 
   sora-recovery unpack $SNAPSHOT_FILE --base-path DIR
@@ -58,7 +61,7 @@ to "run".
 EOF
 }
 
-build() {
+build() (
   local source=$KIT/sora2-network output=$KIT/framenode fresh= tool missing=()
   while [ $# -gt 0 ]; do
     case $1 in
@@ -67,6 +70,8 @@ build() {
       *) die "build: unknown option $1" ;;
     esac
   done
+  [ -f "${SORA_RECOVERY_POLICY:-}" ] && [ "$(sha256 "$SORA_RECOVERY_POLICY")" = "$POLICY_SHA256" ] ||
+    die "source builds require the production SORA_RECOVERY_POLICY file. The Linux kit includes framenode."
   for tool in git rustup cargo cc c++ make cmake clang protoc pkg-config; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
@@ -80,29 +85,36 @@ On Debian or Ubuntu, install them with:
 EOF
     exit 1
   fi
-  if [ ! -d "$source/.git" ]; then
+  if [ ! -e "$source/.git" ]; then
     git init -q "$source"
     fresh=1
   fi
-  say "fetching $SOURCE_COMMIT from $SOURCE_REPOSITORY"
-  # A shallow fetch only for a clone made here; an existing clone keeps its history.
-  git -C "$source" fetch -q ${fresh:+--depth 1} "$SOURCE_REPOSITORY" "$SOURCE_COMMIT"
-  git -C "$source" -c advice.detachedHead=false checkout -q "$SOURCE_COMMIT"
-  # The node version carries `git rev-parse --short HEAD`; nine digits match the release.
-  git -C "$source" config core.abbrev 9
-  [ "$(git -C "$source" rev-parse HEAD)" = "$SOURCE_COMMIT" ] || die "$source is not at $SOURCE_COMMIT"
-  [ -z "$(git -C "$source" status --porcelain --untracked-files=no)" ] || die "$source has local changes"
+  if ! git -C "$source" cat-file -e "$SOURCE_COMMIT^{commit}" 2>/dev/null; then
+    say "fetching $SOURCE_COMMIT from $SOURCE_REPOSITORY"
+    git -C "$source" fetch -q ${fresh:+--depth 1} "$SOURCE_REPOSITORY" "$SOURCE_COMMIT"
+  fi
+  # The published tree has a placeholder. Apply the approved file to an
+  # exported tree, never the operator's checkout or the distribution.
+  local tree
+  tree=$(mktemp -d)
+  trap 'rm -rf -- "$tree"' EXIT
+  git -C "$source" archive "$SOURCE_COMMIT" | tar -x -C "$tree"
+  cp "$SORA_RECOVERY_POLICY" "$tree/runtime/src/incident_recovery/generated.rs"
+  source=$tree
   local channel
   channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$source/rust-toolchain.toml")
   [ -n "$channel" ] || die "no toolchain channel in $source/rust-toolchain.toml"
   rustup toolchain install "$channel" --profile minimal --component rust-src \
     --target wasm32-unknown-unknown,wasm32v1-none
   say "compiling framenode; the first build takes 30-60 minutes and about 40 GB of disk"
-  (cd "$source" && CARGO_NET_GIT_FETCH_WITH_CLI=true \
+  (cd "$source" && GIT_COMMIT="${SOURCE_COMMIT:0:12}" CARGO_TARGET_DIR="$tree/target" CARGO_NET_GIT_FETCH_WITH_CLI=true \
     cargo build --release --locked -p framenode --features include-real-files)
+  if [ "$(sha256 "$source/target/release/framenode")" != "$NODE_SHA256" ]; then
+    die "rebuild differs from the release binary. Leaving the installed node unchanged"
+  fi
   install -m 0755 "$source/target/release/framenode" "$output"
   say "built $("$output" --version) at $output, SHA-256 $(sha256 "$output")"
-}
+)
 
 unpack() {
   local snapshot= base=${SORA_BASE_PATH:-}
@@ -200,10 +212,11 @@ run() {
   [ -d "$base" ] || die "no such directory: $base"
   base=$(cd -- "$base" && pwd)
   local old=$base/chains/$OLD_CHAIN db=$base/chains/$CHAIN/db/full inherent=$base/recovery-inherent
-  # Warp sync starts from an empty database once the recovery chain has finality.
-  [ -n "$warp" ] || [ -f "$db/CURRENT" ] ||
+  # Clean full nodes can fetch blocks from the recovery bootnodes.
+  [ -z "$validator" ] || [ -n "$warp" ] || [ -f "$db/CURRENT" ] ||
     die "no recovery database in $db; first run: sora-recovery unpack $SNAPSHOT_FILE --base-path $base"
   [ -x "$NODE" ] || die "no node binary at $NODE; first run: sora-recovery build"
+  [ "$(sha256 "$NODE")" = "$NODE_SHA256" ] || die "framenode differs from the pinned release binary"
   [ "$(sha256 "$SPEC")" = "$SPEC_SHA256" ] || die "$SPEC is not the release chain spec"
   [ "$(sha256 "$BUNDLE/BUNDLE.json")" = "$BUNDLE_SHA256" ] || die "$BUNDLE is not the release work bundle"
   if [ -z "$node_key" ]; then
@@ -227,7 +240,20 @@ run() {
   args=(--chain "$SPEC" --base-path "$base" --recovery-inherent-dir "$inherent" --state-pruning archive
         ${args[@]+"${args[@]}"})
   if [ -n "$print" ]; then
-    printf 'node:  %s' "$NODE"; printf ' %q' "${args[@]}"; printf '\n'
+    local arg redact=
+    printf 'node:  %s' "$NODE"
+    for arg in "${args[@]}"; do
+      if [ -n "$redact" ]; then
+        arg='[redacted]'; redact=
+      else
+        case $arg in
+          --node-key) redact=1 ;;
+          --node-key=*) arg='--node-key=[redacted]' ;;
+        esac
+      fi
+      printf ' %q' "$arg"
+    done
+    printf '\n'
     if [ -n "$validator" ]; then
       printf 'feeder: python3 %q run --bundle %q --inherent-dir %q --rpc http://127.0.0.1:%s\n' \
         "$BUNDLE/recovery_feeder.py" "$BUNDLE" "$inherent" "$rpc_port"
